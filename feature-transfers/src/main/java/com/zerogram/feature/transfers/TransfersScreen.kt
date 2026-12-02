@@ -2,8 +2,9 @@ package com.zerogram.feature.transfers
 
 import android.app.DownloadManager
 import android.content.Intent
-import android.os.Environment
 import android.widget.Toast
+import com.zerogram.core.data.transfer.TransferPhase
+import com.zerogram.core.data.transfer.TransferRuntimeInfo
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.core.LinearOutSlowInEasing
@@ -67,6 +68,7 @@ fun TransfersScreen(
     
     val uploads by viewModel.uploads.collectAsState(initial = emptyList())
     val downloads by viewModel.downloads.collectAsState(initial = emptyList())
+    val runtimeInfo by viewModel.runtimeInfo.collectAsState()
     val currentJobs = if (selectedTabIndex == 0) uploads else downloads
 
     var selectedJobIds by remember { mutableStateOf(setOf<String>()) }
@@ -201,6 +203,7 @@ fun TransfersScreen(
 
             TransferListSection(
                 jobs = currentJobs,
+                runtimeInfo = runtimeInfo,
                 emptyMessage = if (selectedTabIndex == 0) "No active uploads" else "No active downloads",
                 selectedJobIds = selectedJobIds,
                 onToggleSelection = { id ->
@@ -216,6 +219,8 @@ fun TransfersScreen(
                 onRemoveJobs = { ids, delVault, delStorage -> viewModel.removeJobs(ids, delVault, delStorage) },
                 onGetFileFolderId = { viewModel.getFileFolderId(it) },
                 onGetLocationPath = { fileId, type -> viewModel.getLocationPath(fileId, type) },
+                onResolveDownloadedFile = { viewModel.resolveDownloadedFile(it) },
+                onGetDownloadsDir = { viewModel.getDownloadsDirectory() },
                 onNavigateToFolder = onNavigateToFolder
             )
         }
@@ -243,6 +248,7 @@ fun TransfersScreen(
 @Composable
 fun TransferListSection(
     jobs: List<TransferJobWithFile>,
+    runtimeInfo: Map<String, TransferRuntimeInfo>,
     emptyMessage: String,
     selectedJobIds: Set<String>,
     onToggleSelection: (String) -> Unit,
@@ -252,6 +258,8 @@ fun TransferListSection(
     onRemoveJobs: (Set<String>, Boolean, Boolean) -> Unit,
     onGetFileFolderId: suspend (String) -> String?,
     onGetLocationPath: suspend (String, String) -> String,
+    onResolveDownloadedFile: (String) -> File,
+    onGetDownloadsDir: () -> File,
     onNavigateToFolder: (String) -> Unit
 ) {
     if (jobs.isEmpty()) {
@@ -285,7 +293,8 @@ fun TransferListSection(
                 }
                 items(inProgress, key = { it.job.id }, contentType = { "transfer_item" }) { item ->
                     TransferJobItem(
-                        item = item, 
+                        item = item,
+                        runtime = runtimeInfo[item.job.id],
                         isSelected = selectedJobIds.contains(item.job.id),
                         selectionMode = selectedJobIds.isNotEmpty(),
                         onToggleSelection = { onToggleSelection(item.job.id) },
@@ -295,6 +304,8 @@ fun TransferListSection(
                         onRemoveJobs = onRemoveJobs,
                         onGetFileFolderId = onGetFileFolderId,
                         onGetLocationPath = onGetLocationPath,
+                        onResolveDownloadedFile = onResolveDownloadedFile,
+                        onGetDownloadsDir = onGetDownloadsDir,
                         onNavigateToFolder = onNavigateToFolder
                     )
                 }
@@ -306,7 +317,8 @@ fun TransferListSection(
                 }
                 items(paused, key = { it.job.id }, contentType = { "transfer_item" }) { item ->
                     TransferJobItem(
-                        item = item, 
+                        item = item,
+                        runtime = runtimeInfo[item.job.id],
                         isSelected = selectedJobIds.contains(item.job.id),
                         selectionMode = selectedJobIds.isNotEmpty(),
                         onToggleSelection = { onToggleSelection(item.job.id) },
@@ -316,6 +328,8 @@ fun TransferListSection(
                         onRemoveJobs = onRemoveJobs,
                         onGetFileFolderId = onGetFileFolderId,
                         onGetLocationPath = onGetLocationPath,
+                        onResolveDownloadedFile = onResolveDownloadedFile,
+                        onGetDownloadsDir = onGetDownloadsDir,
                         onNavigateToFolder = onNavigateToFolder
                     )
                 }
@@ -327,7 +341,8 @@ fun TransferListSection(
                 }
                 items(completedAndOthers, key = { it.job.id }, contentType = { "transfer_item" }) { item ->
                     TransferJobItem(
-                        item = item, 
+                        item = item,
+                        runtime = runtimeInfo[item.job.id],
                         isSelected = selectedJobIds.contains(item.job.id),
                         selectionMode = selectedJobIds.isNotEmpty(),
                         onToggleSelection = { onToggleSelection(item.job.id) },
@@ -337,6 +352,8 @@ fun TransferListSection(
                         onRemoveJobs = onRemoveJobs,
                         onGetFileFolderId = onGetFileFolderId,
                         onGetLocationPath = onGetLocationPath,
+                        onResolveDownloadedFile = onResolveDownloadedFile,
+                        onGetDownloadsDir = onGetDownloadsDir,
                         onNavigateToFolder = onNavigateToFolder
                     )
                 }
@@ -369,6 +386,7 @@ fun SectionHeader(title: String) {
 @Composable
 fun TransferJobItem(
     item: TransferJobWithFile,
+    runtime: TransferRuntimeInfo?,
     isSelected: Boolean,
     selectionMode: Boolean,
     onToggleSelection: () -> Unit,
@@ -378,6 +396,8 @@ fun TransferJobItem(
     onRemoveJobs: (Set<String>, Boolean, Boolean) -> Unit,
     onGetFileFolderId: suspend (String) -> String?,
     onGetLocationPath: suspend (String, String) -> String,
+    onResolveDownloadedFile: (String) -> File,
+    onGetDownloadsDir: () -> File,
     onNavigateToFolder: (String) -> Unit
 ) {
     val job = item.job
@@ -440,15 +460,58 @@ fun TransferJobItem(
             val statusColor = when (job.status) {
                 "completed" -> SuccessGreen
                 "failed", "canceled" -> ErrorRed
-                else -> TextSecondary
+                else -> if (runtime?.phase == TransferPhase.WAITING_FOR_NETWORK || runtime?.phase == TransferPhase.RATE_LIMITED) LightBlue else TextSecondary
+            }
+
+            val statusLabel = when {
+                (job.status == "downloading" || job.status == "uploading") && runtime != null -> {
+                    when (runtime.phase) {
+                        TransferPhase.WAITING_FOR_NETWORK -> "Waiting for network"
+                        TransferPhase.WAITING_FOR_AUTH -> "Signing in..."
+                        TransferPhase.CONNECTING -> "Connecting..."
+                        TransferPhase.DECRYPTING -> "Decrypting..."
+                        TransferPhase.ENCRYPTING -> "Encrypting..."
+                        TransferPhase.RATE_LIMITED -> runtime.detailText ?: "Rate limited"
+                        TransferPhase.RETRYING -> runtime.detailText ?: "Retrying..."
+                        TransferPhase.DOWNLOADING -> {
+                            buildString {
+                                append("Downloading")
+                                if (runtime.speedBytesPerSec > 0L) {
+                                    append(" • ")
+                                    append(formatBytes(runtime.speedBytesPerSec))
+                                    append("/s")
+                                }
+                                val eta = runtime.etaSeconds
+                                if (eta != null && eta > 0L) {
+                                    append(" • ")
+                                    append(formatEta(eta))
+                                }
+                            }
+                        }
+                        TransferPhase.UPLOADING -> {
+                            buildString {
+                                append("Uploading")
+                                if (runtime.speedBytesPerSec > 0L) {
+                                    append(" • ")
+                                    append(formatBytes(runtime.speedBytesPerSec))
+                                    append("/s")
+                                }
+                            }
+                        }
+                        TransferPhase.QUEUED -> "Queued"
+                    }
+                }
+                else -> job.status.replaceFirstChar { it.uppercase() }
             }
             
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Text(
-                    text = job.status.replaceFirstChar { it.uppercase() },
+                    text = statusLabel,
                     color = statusColor,
                     fontSize = 12.sp,
-                    fontWeight = FontWeight.Medium
+                    fontWeight = FontWeight.Medium,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
                 )
                 
                 Spacer(modifier = Modifier.width(8.dp))
@@ -467,6 +530,17 @@ fun TransferJobItem(
                         overflow = TextOverflow.Ellipsis
                     )
                 }
+            }
+
+            if (job.status == "failed" && !job.lastError.isNullOrBlank()) {
+                Spacer(modifier = Modifier.height(2.dp))
+                Text(
+                    text = job.lastError ?: "",
+                    color = ErrorRed.copy(alpha = 0.9f),
+                    fontSize = 11.sp,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis
+                )
             }
             
             if (job.status == "uploading" || job.status == "downloading" || job.status == "paused" || job.status == "queued") {
@@ -526,8 +600,7 @@ fun TransferJobItem(
                             onClick = {
                                 menuExpanded = false
                                 if (job.type == "download") {
-                                    val downloadsDir = File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS), "Zerogram")
-                                    val file = File(downloadsDir, item.displayName)
+                                    val file = onResolveDownloadedFile(item.displayName)
                                     if (file.exists()) {
                                         FileOpener.openFile(context, file, item.mimeType)
                                     } else {
@@ -554,9 +627,7 @@ fun TransferJobItem(
                                     }
                                 } else {
                                     try {
-                                        val downloadsDir = File(
-                                            Environment.getExternalStoragePublicDirectory(
-                                                Environment.DIRECTORY_DOWNLOADS), "Zerogram")
+                                        val downloadsDir = onGetDownloadsDir()
                                         if (!downloadsDir.exists()) downloadsDir.mkdirs()
                                         
                                         val uri = FileProvider.getUriForFile(
@@ -666,6 +737,14 @@ fun TransferJobItem(
                 }
             }
         }
+    }
+}
+
+private fun formatEta(seconds: Long): String {
+    return when {
+        seconds >= 3600 -> "${seconds / 3600}h ${(seconds % 3600) / 60}m left"
+        seconds >= 60 -> "${seconds / 60}m ${seconds % 60}s left"
+        else -> "${seconds}s left"
     }
 }
 

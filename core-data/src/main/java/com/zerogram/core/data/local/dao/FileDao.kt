@@ -79,6 +79,9 @@ interface FileDao {
     @Update
     suspend fun updateFile(file: FileEntity)
 
+    @Query("UPDATE files SET telegram_file_id = :telegramFileId, updated_at = :updatedAt WHERE id = :id")
+    suspend fun updateTelegramFileId(id: String, telegramFileId: String, updatedAt: Long = System.currentTimeMillis())
+
     @Query("DELETE FROM files WHERE id = :id")
     suspend fun deleteFile(id: String)
 

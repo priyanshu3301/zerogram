@@ -106,38 +106,85 @@ class CryptoManager @Inject constructor() {
 
             FileInputStream(inputFile).use { fis ->
                 streamingAead.newDecryptingStream(fis, associatedData).use { cipherStream ->
-                    cipherStream.copyTo(outputStream)
+                    val buffer = ByteArray(64 * 1024)
+                    while (true) {
+                        val bytesRead = cipherStream.read(buffer)
+                        if (bytesRead == -1) break
+                        try {
+                            outputStream.write(buffer, 0, bytesRead)
+                        } catch (writeErr: java.io.IOException) {
+                            val msg = writeErr.message.orEmpty()
+                            if (msg.contains("ENOSPC", ignoreCase = true) || msg.contains("No space left", ignoreCase = true)) {
+                                return AppResult.Failure(
+                                    AppError.InsufficientStorageError("Not enough storage space to save file", 0L)
+                                )
+                            }
+                            if (msg.contains("EACCES", ignoreCase = true) || msg.contains("Permission denied", ignoreCase = true)) {
+                                return AppResult.Failure(
+                                    AppError.PermissionError("Storage write permission denied", "MANAGE_EXTERNAL_STORAGE")
+                                )
+                            }
+                            return AppResult.Failure(
+                                AppError.UnknownError("Failed writing decrypted file: $msg", writeErr)
+                            )
+                        }
+                    }
                 }
             }
 
+            outputStream.flush()
             outputStream.close()
             AppResult.Success(Unit)
         } catch (e: java.security.GeneralSecurityException) {
             try { outputStream.close() } catch (ignored: Exception) {}
-            com.zerogram.core.logging.SecureLogger.e("CryptoManager", "Decryption failed: wrong key or corrupted data", e)
-            AppResult.Failure(AppError.UnknownError("Incorrect vault key, or the downloaded backup is corrupted."))
+            SecureLogger.e("CryptoManager", "Decryption failed: wrong key or corrupted data", e)
+            AppResult.Failure(
+                AppError.CryptoError(
+                    "Incorrect vault key, or the downloaded file is corrupted.",
+                    AppError.CryptoError.CryptoCause.INTEGRITY_TAG_MISMATCH
+                )
+            )
         } catch (e: java.io.FileNotFoundException) {
             try { outputStream.close() } catch (ignored: Exception) {}
-            com.zerogram.core.logging.SecureLogger.e("CryptoManager", "Decryption failed: File not found", e)
-            AppResult.Failure(AppError.UnknownError("File not found or permission denied: ${e.message}"))
+            SecureLogger.e("CryptoManager", "Decryption failed: File not found", e)
+            AppResult.Failure(AppError.FileNotFoundError("File not found or permission denied: ${e.message}"))
         } catch (e: java.io.IOException) {
             try { outputStream.close() } catch (ignored: Exception) {}
-            com.zerogram.core.logging.SecureLogger.e("CryptoManager", "Decryption failed: IO or stream error (likely wrong key)", e)
-            AppResult.Failure(AppError.UnknownError("Incorrect vault key, or the downloaded backup is corrupted."))
+            val msg = e.message.orEmpty()
+            if (msg.contains("ENOSPC", ignoreCase = true) || msg.contains("No space left", ignoreCase = true)) {
+                return AppResult.Failure(AppError.InsufficientStorageError("Not enough storage space to save file", 0L))
+            }
+            SecureLogger.e("CryptoManager", "Decryption failed: IO or stream error (likely wrong key or corrupt ciphertext)", e)
+            AppResult.Failure(
+                AppError.CryptoError(
+                    "Incorrect vault key, or the downloaded file is corrupted.",
+                    AppError.CryptoError.CryptoCause.INTEGRITY_TAG_MISMATCH
+                )
+            )
         } catch (e: Exception) {
             try { outputStream.close() } catch (ignored: Exception) {}
-            com.zerogram.core.logging.SecureLogger.e("CryptoManager", "Decryption failed", e)
-            AppResult.Failure(AppError.UnknownError("Decryption failed: ${e.message}"))
+            SecureLogger.e("CryptoManager", "Decryption failed", e)
+            AppResult.Failure(AppError.UnknownError("Decryption failed: ${e.message}", e))
         }
     }
 
     fun decryptFile(inputFile: File, outputFile: File, key: ByteArray): AppResult<Unit> {
         return try {
-            val fos = FileOutputStream(outputFile)
-            decryptStream(inputFile, fos, key)
+            outputFile.parentFile?.mkdirs()
+            FileOutputStream(outputFile).use { fos ->
+                decryptStream(inputFile, fos, key)
+            }
+        } catch (e: java.io.FileNotFoundException) {
+            SecureLogger.e("CryptoManager", "Cannot open output file for decryption", e)
+            val msg = e.message.orEmpty()
+            if (msg.contains("EACCES", ignoreCase = true) || msg.contains("Permission denied", ignoreCase = true)) {
+                AppResult.Failure(AppError.PermissionError("Storage permission denied when writing file", "MANAGE_EXTERNAL_STORAGE"))
+            } else {
+                AppResult.Failure(AppError.FileNotFoundError("Cannot create output file: ${e.message}"))
+            }
         } catch (e: Exception) {
-            com.zerogram.core.logging.SecureLogger.e("CryptoManager", "Decryption failed", e)
-            AppResult.Failure(AppError.UnknownError("Decryption failed: ${e.message}"))
+            SecureLogger.e("CryptoManager", "Decryption failed", e)
+            AppResult.Failure(AppError.UnknownError("Decryption failed: ${e.message}", e))
         }
     }
 }

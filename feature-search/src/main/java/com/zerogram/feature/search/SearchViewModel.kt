@@ -20,6 +20,9 @@ import javax.inject.Inject
 
 
 
+import com.zerogram.core.data.transfer.EnqueueDownloadOutcome
+import com.zerogram.core.data.transfer.TransferEngine
+import com.zerogram.core.ui.utils.FileOpener
 import com.zerogram.domain.repository.IVaultManager
 
 @OptIn(ExperimentalCoroutinesApi::class, kotlinx.coroutines.FlowPreview::class)
@@ -27,7 +30,8 @@ import com.zerogram.domain.repository.IVaultManager
 class SearchViewModel @Inject constructor(
     @ApplicationContext private val context: Context,
     private val database: ZerogramDatabase,
-    private val vaultManager: IVaultManager
+    private val vaultManager: IVaultManager,
+    private val transferEngine: TransferEngine
 ) : ViewModel() {
 
     private val _searchQuery = MutableStateFlow("")
@@ -313,34 +317,13 @@ class SearchViewModel @Inject constructor(
 
     fun onFileClicked(fileId: String) {
         viewModelScope.launch {
-            val fileEntity = database.fileDao().getFileById(fileId) ?: return@launch
-            val downloadsDir = File(android.os.Environment.getExternalStoragePublicDirectory(android.os.Environment.DIRECTORY_DOWNLOADS), "Zerogram")
-            val targetFile = File(downloadsDir, fileEntity.displayName)
-            
-            if (targetFile.exists() && targetFile.length() > 0) {
-                // Open file
-            } else {
-                val existingDownloadJob = database.transferJobDao().getJobByFileIdAndType(fileId, "download")
-                if (existingDownloadJob == null) {
-                    val jobId = UUID.randomUUID().toString()
-                    val now = System.currentTimeMillis()
-                    val jobEntity = com.zerogram.data.local.entity.TransferJobEntity(
-                        id = jobId,
-                        fileId = fileId,
-                        type = "download",
-                        status = "queued",
-                        progressBytes = 0L,
-                        totalBytes = fileEntity.sizeBytes,
-                        retryCount = 0,
-                        lastError = null,
-                        createdAt = now,
-                        updatedAt = now
-                    )
-                    database.transferJobDao().insertJob(jobEntity)
-                    val intent = android.content.Intent().apply { setClassName(context.packageName, "com.zerogram.service.TransferService") }
-            context.startForegroundService(intent)
-                    _uiEvents.emit("Download started for ${fileEntity.displayName}")
+            when (val outcome = transferEngine.enqueueOrOpenFile(fileId)) {
+                is EnqueueDownloadOutcome.OpenExistingFile -> {
+                    FileOpener.openFile(context, outcome.file, outcome.mimeType)
                 }
+                is EnqueueDownloadOutcome.Enqueued -> _uiEvents.emit(outcome.message)
+                is EnqueueDownloadOutcome.AlreadyInProgress -> _uiEvents.emit("Already downloading ${outcome.displayName}")
+                is EnqueueDownloadOutcome.Error -> _uiEvents.emit(outcome.message)
             }
         }
     }

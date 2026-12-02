@@ -33,11 +33,44 @@ interface TransferJobDao {
     @Query("SELECT * FROM transfer_jobs WHERE type = :type AND status = 'queued' ORDER BY created_at ASC LIMIT 1")
     suspend fun getNextPendingJob(type: String): TransferJobEntity?
 
+    @Query("SELECT * FROM transfer_jobs WHERE type = :type AND status = 'queued' ORDER BY created_at ASC LIMIT :limit")
+    suspend fun getNextPendingJobs(type: String, limit: Int): List<TransferJobEntity>
+
+    @Query("SELECT COUNT(*) FROM transfer_jobs WHERE status IN ('queued', 'downloading', 'uploading')")
+    fun observePendingOrActiveJobsCount(): Flow<Int>
+
+    @Query("SELECT COUNT(*) FROM transfer_jobs WHERE status IN ('queued', 'downloading', 'uploading')")
+    suspend fun getPendingOrActiveJobsCount(): Int
+
     @Query("SELECT * FROM transfer_jobs WHERE type = :type AND (status = 'uploading' OR status = 'downloading')")
     suspend fun getActiveJobs(type: String): List<TransferJobEntity>
 
     @Query("UPDATE transfer_jobs SET status = :status, updated_at = :updatedAt WHERE id = :id")
     suspend fun updateJobStatus(id: String, status: String, updatedAt: Long = System.currentTimeMillis())
+
+    @Query("UPDATE transfer_jobs SET progress_bytes = :progressBytes, total_bytes = :totalBytes, updated_at = :updatedAt WHERE id = :id AND status IN ('downloading', 'uploading')")
+    suspend fun updateJobProgressIfActive(id: String, progressBytes: Long, totalBytes: Long, updatedAt: Long = System.currentTimeMillis())
+
+    @Query("UPDATE transfer_jobs SET retry_count = :retryCount, last_error = :lastError, updated_at = :updatedAt WHERE id = :id AND status IN ('downloading', 'uploading')")
+    suspend fun updateJobRetryState(id: String, retryCount: Int, lastError: String?, updatedAt: Long = System.currentTimeMillis())
+
+    @Query("UPDATE transfer_jobs SET status = 'completed', progress_bytes = :totalBytes, total_bytes = :totalBytes, last_error = NULL, updated_at = :updatedAt WHERE id = :id")
+    suspend fun markJobCompleted(id: String, totalBytes: Long, updatedAt: Long = System.currentTimeMillis())
+
+    @Query("UPDATE transfer_jobs SET status = 'failed', retry_count = :retryCount, last_error = :lastError, updated_at = :updatedAt WHERE id = :id")
+    suspend fun markJobFailed(id: String, retryCount: Int, lastError: String?, updatedAt: Long = System.currentTimeMillis())
+
+    @Query("UPDATE transfer_jobs SET status = 'queued', progress_bytes = 0, total_bytes = :totalBytes, retry_count = 0, last_error = NULL, updated_at = :updatedAt WHERE id = :id")
+    suspend fun resetJobForDownload(id: String, totalBytes: Long, updatedAt: Long = System.currentTimeMillis())
+
+    @Query("UPDATE transfer_jobs SET status = 'queued', last_error = NULL, updated_at = :updatedAt WHERE id = :id")
+    suspend fun requeueJob(id: String, updatedAt: Long = System.currentTimeMillis())
+
+    @Query("UPDATE transfer_jobs SET status = 'queued', last_error = NULL, updated_at = :updatedAt WHERE id IN (:ids)")
+    suspend fun requeueJobs(ids: List<String>, updatedAt: Long = System.currentTimeMillis())
+
+    @Query("UPDATE transfer_jobs SET status = 'queued', last_error = NULL, updated_at = :updatedAt WHERE type = :type AND status IN (:currentStatuses)")
+    suspend fun requeueJobsByTypeAndStatuses(type: String, currentStatuses: List<String>, updatedAt: Long = System.currentTimeMillis())
 
     @Query("UPDATE transfer_jobs SET status = :status, updated_at = :updatedAt WHERE id IN (:ids)")
     suspend fun updateJobStatuses(ids: List<String>, status: String, updatedAt: Long = System.currentTimeMillis())

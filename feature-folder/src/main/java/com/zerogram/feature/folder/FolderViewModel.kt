@@ -33,6 +33,8 @@ import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.distinctUntilChanged
+import com.zerogram.core.data.transfer.EnqueueDownloadOutcome
+import com.zerogram.core.data.transfer.TransferEngine
 import com.zerogram.core.ui.R
 import com.zerogram.crypto.CryptoManager
 import com.zerogram.domain.model.AppResult
@@ -52,7 +54,8 @@ class FolderViewModel @Inject constructor(
     @ApplicationContext private val context: Context,
     private val database: ZerogramDatabase,
     private val vaultManager: IVaultManager,
-    private val cryptoManager: CryptoManager
+    private val cryptoManager: CryptoManager,
+    private val transferEngine: TransferEngine
 ) : ViewModel() {
 
     private val _breadcrumbs = MutableStateFlow<List<Breadcrumb>>(listOf(Breadcrumb(null, "All files")))
@@ -228,8 +231,7 @@ class FolderViewModel @Inject constructor(
 
                 database.fileDao().insertFile(fileEntity)
                 database.transferJobDao().insertJob(jobEntity)
-                val intent = android.content.Intent().apply { setClassName(context.packageName, "com.zerogram.service.TransferService") }
-            context.startForegroundService(intent)
+                transferEngine.kick(startForeground = true)
             }
         }
     }
@@ -237,45 +239,13 @@ class FolderViewModel @Inject constructor(
 
     fun onFileClicked(fileId: String) {
         viewModelScope.launch {
-            val fileEntity = database.fileDao().getFileById(fileId) ?: return@launch
-            val downloadsDir = File(android.os.Environment.getExternalStoragePublicDirectory(android.os.Environment.DIRECTORY_DOWNLOADS), "Zerogram")
-            val targetFile = File(downloadsDir, fileEntity.displayName)
-            
-            if (targetFile.exists() && targetFile.length() > 0) {
-                // Open file
-                com.zerogram.core.ui.utils.FileOpener.openFile(context, targetFile, fileEntity.mimeType)
-            } else {
-                // Check if download job exists
-                val existingDownloadJob = database.transferJobDao().getJobByFileIdAndType(fileId, "download")
-                
-                if (existingDownloadJob == null) {
-                    // Start download
-                    val jobId = UUID.randomUUID().toString()
-                    val now = System.currentTimeMillis()
-                    val jobEntity = TransferJobEntity(
-                        id = jobId,
-                        fileId = fileId,
-                        type = "download",
-                        status = "queued",
-                        progressBytes = 0L,
-                        totalBytes = fileEntity.sizeBytes,
-                        retryCount = 0,
-                        lastError = null,
-                        createdAt = now,
-                        updatedAt = now
-                    )
-                    database.transferJobDao().insertJob(jobEntity)
-                    
-                    // Wake up TransferService
-                    val intent = android.content.Intent().apply { setClassName(context.packageName, "com.zerogram.service.TransferService") }
-            context.startForegroundService(intent)
-                    
-                    _uiEvents.emit("Download started for ${fileEntity.displayName}")
-                } else if (existingDownloadJob.status == "completed") {
-                    _uiEvents.emit("File already downloaded. Check your Downloads folder.")
-                } else {
-                    _uiEvents.emit("Already downloading ${fileEntity.displayName}")
+            when (val outcome = transferEngine.enqueueOrOpenFile(fileId)) {
+                is EnqueueDownloadOutcome.OpenExistingFile -> {
+                    com.zerogram.core.ui.utils.FileOpener.openFile(context, outcome.file, outcome.mimeType)
                 }
+                is EnqueueDownloadOutcome.Enqueued -> _uiEvents.emit(outcome.message)
+                is EnqueueDownloadOutcome.AlreadyInProgress -> _uiEvents.emit("Already downloading ${outcome.displayName}")
+                is EnqueueDownloadOutcome.Error -> _uiEvents.emit(outcome.message)
             }
         }
     }

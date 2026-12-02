@@ -177,7 +177,7 @@ class VaultManagerImpl @Inject constructor(
             val fileId = dbMessage.documentFileId!!
 
             // Download file
-            val downloadedFilePath = downloadFile(fileId)
+            val downloadedFilePath = downloadFile(fileId, chatId, dbMessage.id)
                 ?: return@withContext AppResult.Failure(AppError.NetworkError("Failed to download database.encrypt"))
 
             val encryptedDbFile = File(downloadedFilePath)
@@ -328,7 +328,7 @@ class VaultManagerImpl @Inject constructor(
         }
     }
 
-    private suspend fun downloadFile(fileId: String): String? {
+    private suspend fun downloadFile(fileId: String, chatId: Long? = null, messageId: Long? = null): String? {
         // First check if it's already downloaded
         val existingPath = telegramRepository.getLocalFilePath(fileId)
         if (existingPath != null) {
@@ -342,8 +342,13 @@ class VaultManagerImpl @Inject constructor(
         }
 
         return try {
-            val event = telegramRepository.downloadDocument(fileId, 0, 1)
-                .first { it is DownloadEvent.Completed || it is DownloadEvent.Failed }
+            val event = telegramRepository.downloadDocument(
+                telegramFileId = fileId,
+                offset = 0,
+                priority = 32,
+                chatId = chatId,
+                messageId = messageId
+            ).first { it is DownloadEvent.Completed || it is DownloadEvent.Failed }
             (event as? DownloadEvent.Completed)?.localPath
         } catch (e: Exception) {
             null

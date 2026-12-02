@@ -5,6 +5,19 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.4.0] - 2026-12-02
+
+### Added
+- Centralized `TransferEngine` in `:core-data` supporting 2 concurrent downloads, immediate per-job cancellation, startup/unlock recovery of interrupted transfers, and live speed/ETA/phase status.
+- Automatic `ConnectivityManager` + TDLib connection/auth gating so offline transfers pause cleanly and resume automatically when connectivity returns without burning retry budget.
+- Automatic `GetMessage` file-reference refresh in `TDLibClient` when cached `remoteFileId` tokens expire or cannot be downloaded.
+- Atomic `.part` decryption, pre-flight storage/permission checks, `MediaScannerConnection` registration, and inline error reporting (`lastError`) in Transfers UI.
+- JVM unit test suite for `TransferEngine` and `DownloadPaths`.
+
+### Fixed
+- Fixed downloads staying stuck in `Queued` due to missing active vault key recovery, `stopSelf()` races, zombie `isDownloading` flags, inverted TDLib download priority (`32` is highest), silent `synchronous = false` download stops, and `_fileUpdates` buffer overflow.
+- Unified file tap-to-download/open logic across Folders, Categories, and Search so failed/paused/canceled/deleted downloads restart cleanly instead of saying "Already downloading".
+
 ## [Unreleased]
 
 ### Added

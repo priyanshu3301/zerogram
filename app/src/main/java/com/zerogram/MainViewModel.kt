@@ -2,6 +2,7 @@ package com.zerogram
 
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import com.zerogram.core.data.transfer.TransferEngine
 import com.zerogram.domain.repository.CredentialsManager
 import com.zerogram.domain.repository.ITelegramRepository
 import com.zerogram.domain.repository.IVaultManager
@@ -20,7 +21,8 @@ import javax.inject.Inject
 class MainViewModel @Inject constructor(
     private val telegramRepository: ITelegramRepository,
     private val credentialsManager: CredentialsManager,
-    private val vaultManager: IVaultManager
+    private val vaultManager: IVaultManager,
+    private val transferEngine: TransferEngine
     // NOTE: StatsRepository is intentionally NOT injected here anymore.
     // It used to be injected purely "to eagerly load stats", which made Hilt
     // construct it (and start its Room-querying stateIn() flows) the instant
@@ -46,6 +48,7 @@ class MainViewModel @Inject constructor(
                             try {
                                 if (vaultManager.restoreSavedVault()) {
                                     _startDestination.value = "Home"
+                                    transferEngine.recoverAndResumePendingTransfers()
                                 } else {
                                     _startDestination.value = "VaultSelection"
                                 }

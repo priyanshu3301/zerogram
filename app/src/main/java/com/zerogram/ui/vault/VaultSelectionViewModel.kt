@@ -3,6 +3,7 @@ package com.zerogram.feature.vault
 import android.app.Application
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import com.zerogram.core.data.transfer.TransferEngine
 import com.zerogram.domain.model.AppResult
 import com.zerogram.domain.repository.ITelegramRepository
 import com.zerogram.domain.repository.IVaultManager
@@ -24,7 +25,8 @@ sealed class VaultSelectionState {
 class VaultSelectionViewModel @Inject constructor(
     private val context: Application,
     private val telegramRepository: ITelegramRepository,
-    private val vaultManager: IVaultManager
+    private val vaultManager: IVaultManager,
+    private val transferEngine: TransferEngine
 ) : ViewModel() {
 
     private val _uiState = MutableStateFlow<VaultSelectionState>(VaultSelectionState.Loading)
@@ -117,8 +119,7 @@ class VaultSelectionViewModel @Inject constructor(
             when (val result = vaultManager.unlockVault(chatId, keyBase64)) {
                 is AppResult.Success -> {
                     _actionState.value = VaultActionState.VaultUnlocked
-                    val intent = android.content.Intent().apply { setClassName(context.packageName, "com.zerogram.service.TransferService") }
-            context.startForegroundService(intent)
+                    transferEngine.recoverAndResumePendingTransfers()
                 }
                 is AppResult.Failure -> {
                     _actionState.value = VaultActionState.UnlockFailed(result.error.message)

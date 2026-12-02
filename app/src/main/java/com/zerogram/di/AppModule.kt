@@ -1,9 +1,11 @@
 package com.zerogram.di
 
+import com.zerogram.core.data.transfer.TransferServiceLauncher
 import com.zerogram.domain.repository.ITelegramRepository
 import com.zerogram.domain.repository.IVaultManager
 import com.zerogram.data.repository.VaultManagerImpl
 import com.zerogram.core.tdlib.TDLibClient
+import com.zerogram.service.AndroidTransferServiceLauncher
 import dagger.Binds
 import dagger.Module
 import dagger.hilt.InstallIn
@@ -25,4 +27,8 @@ abstract class AppModule {
     @Binds
     @Singleton
     abstract fun bindVaultManager(impl: VaultManagerImpl): IVaultManager
+
+    @Binds
+    @Singleton
+    abstract fun bindTransferServiceLauncher(impl: AndroidTransferServiceLauncher): TransferServiceLauncher
 }

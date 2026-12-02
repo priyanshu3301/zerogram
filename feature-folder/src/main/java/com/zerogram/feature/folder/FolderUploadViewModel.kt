@@ -5,6 +5,7 @@ import android.content.Intent
 import android.net.Uri
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import com.zerogram.core.data.transfer.TransferEngine
 import com.zerogram.data.local.ZerogramDatabase
 import com.zerogram.data.local.entity.FileEntity
 import com.zerogram.data.local.entity.FolderEntity
@@ -38,7 +39,8 @@ sealed class FolderUploadState {
 class FolderUploadViewModel @Inject constructor(
     @ApplicationContext private val context: Context,
     private val database: ZerogramDatabase,
-    private val vaultManager: IVaultManager
+    private val vaultManager: IVaultManager,
+    private val transferEngine: TransferEngine
 ) : ViewModel() {
 
     private val _uiState = MutableStateFlow<FolderUploadState>(FolderUploadState.Idle)
@@ -198,8 +200,7 @@ class FolderUploadViewModel @Inject constructor(
                     }
                 }
 
-                val intent = android.content.Intent().apply { setClassName(context.packageName, "com.zerogram.service.TransferService") }
-            context.startForegroundService(intent)
+                transferEngine.kick(startForeground = true)
                 _uiState.value = FolderUploadState.Idle
 
             } catch (e: Exception) {

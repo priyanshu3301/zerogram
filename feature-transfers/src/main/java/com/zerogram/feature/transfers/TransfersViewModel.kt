@@ -2,43 +2,47 @@ package com.zerogram.feature.transfers
 
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
-import com.zerogram.core.logging.SecureLogger
+import com.zerogram.core.data.transfer.DownloadStorage
+import com.zerogram.core.data.transfer.TransferEngine
+import com.zerogram.core.data.transfer.TransferRuntimeInfo
 import com.zerogram.data.local.ZerogramDatabase
 import com.zerogram.data.local.dao.TransferJobWithFile
-import com.zerogram.domain.repository.ITelegramRepository
-import com.zerogram.domain.model.AppResult
 import dagger.hilt.android.lifecycle.HiltViewModel
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
-import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.flow.MutableSharedFlow
-import kotlinx.coroutines.flow.asSharedFlow
-import javax.inject.Inject
-import com.zerogram.domain.repository.IVaultManager
+import kotlinx.coroutines.withContext
 import java.io.File
+import javax.inject.Inject
 
 @HiltViewModel
 class TransfersViewModel @Inject constructor(
-    private val context: android.app.Application,
     private val database: ZerogramDatabase,
-    private val telegramRepository: ITelegramRepository,
-    private val vaultManager: IVaultManager
+    private val transferEngine: TransferEngine,
+    private val downloadStorage: DownloadStorage
 ) : ViewModel() {
 
     private val _uiEvents = MutableSharedFlow<String>()
     val uiEvents = _uiEvents.asSharedFlow()
 
+    val runtimeInfo: StateFlow<Map<String, TransferRuntimeInfo>> = transferEngine.runtimeInfo
+
     private fun sortJobs(list: List<TransferJobWithFile>): List<TransferJobWithFile> {
-        return list.sortedWith(compareBy<TransferJobWithFile> { 
-            when (it.job.status) {
-                "uploading", "downloading" -> 0
-                "queued", "paused" -> 1
-                else -> 2
-            }
-        }.thenByDescending { it.job.createdAt })
+        return list.sortedWith(
+            compareBy<TransferJobWithFile> {
+                when (it.job.status) {
+                    "uploading", "downloading" -> 0
+                    "queued", "paused" -> 1
+                    else -> 2
+                }
+            }.thenByDescending { it.job.createdAt }
+        )
     }
 
     val uploads: StateFlow<List<TransferJobWithFile>> = database.transferJobDao().observeJobsWithFilesByType("upload")
@@ -53,16 +57,13 @@ class TransfersViewModel @Inject constructor(
 
     fun pauseJob(jobId: String) {
         viewModelScope.launch {
-            database.transferJobDao().updateJobStatus(jobId, "paused")
+            transferEngine.pauseJob(jobId)
         }
     }
 
     fun resumeJob(jobId: String) {
         viewModelScope.launch {
-            // Setting it to queued will allow TransferService to pick it up again
-            database.transferJobDao().updateJobStatus(jobId, "queued")
-            val intent = android.content.Intent().apply { setClassName(context.packageName, "com.zerogram.service.TransferService") }
-            context.startForegroundService(intent)
+            transferEngine.resumeJob(jobId)
         }
     }
 
@@ -72,31 +73,21 @@ class TransfersViewModel @Inject constructor(
 
     fun cancelJob(jobId: String) {
         viewModelScope.launch {
-            database.transferJobDao().updateJobStatus(jobId, "canceled")
+            transferEngine.cancelJob(jobId)
             _uiEvents.emit("Transfer canceled")
         }
     }
 
     fun pauseAll(type: String) {
         viewModelScope.launch {
-            database.transferJobDao().updateJobsStatusByTypeAndCurrentStatuses(
-                type = type,
-                targetStatus = "paused",
-                currentStatuses = listOf("uploading", "downloading", "queued")
-            )
+            transferEngine.pauseAll(type)
             _uiEvents.emit("Paused all $type transfers")
         }
     }
 
     fun resumeAll(type: String) {
         viewModelScope.launch {
-            database.transferJobDao().updateJobsStatusByTypeAndCurrentStatuses(
-                type = type,
-                targetStatus = "queued",
-                currentStatuses = listOf("paused", "failed", "canceled")
-            )
-            val intent = android.content.Intent().apply { setClassName(context.packageName, "com.zerogram.service.TransferService") }
-            context.startForegroundService(intent)
+            transferEngine.resumeAll(type)
             _uiEvents.emit("Resumed all $type transfers")
         }
     }
@@ -113,16 +104,14 @@ class TransfersViewModel @Inject constructor(
 
     fun pauseJobs(jobIds: Set<String>) {
         viewModelScope.launch {
-            database.transferJobDao().updateJobStatuses(jobIds.toList(), "paused")
+            transferEngine.pauseJobs(jobIds)
             _uiEvents.emit("Paused ${jobIds.size} transfers")
         }
     }
 
     fun resumeJobs(jobIds: Set<String>) {
         viewModelScope.launch {
-            database.transferJobDao().updateJobStatuses(jobIds.toList(), "queued")
-            val intent = android.content.Intent().apply { setClassName(context.packageName, "com.zerogram.service.TransferService") }
-            context.startForegroundService(intent)
+            transferEngine.resumeJobs(jobIds)
             _uiEvents.emit("Resumed ${jobIds.size} transfers")
         }
     }
@@ -133,64 +122,34 @@ class TransfersViewModel @Inject constructor(
 
     fun cancelJobs(jobIds: Set<String>) {
         viewModelScope.launch {
-            database.transferJobDao().updateJobStatuses(jobIds.toList(), "canceled")
+            transferEngine.cancelJobs(jobIds)
             _uiEvents.emit("Canceled ${jobIds.size} transfers")
         }
     }
 
     fun removeJobs(jobIds: Set<String>, deleteFromVault: Boolean, deleteFromStorage: Boolean) {
         viewModelScope.launch {
-            var filesDeleted = 0
-            jobIds.forEach { jobId ->
-                val job = database.transferJobDao().getJobById(jobId)
-                if (job != null) {
-                    val file = database.fileDao().getFileById(job.fileId)
-                    if (file != null) {
-                        if (deleteFromVault && job.type == "upload") {
-                            database.fileDao().moveFilesToTrash(listOf(file.id), System.currentTimeMillis())
-                            filesDeleted++
-                        }
-                        if (deleteFromStorage && job.type == "download") {
-                            val downloadsDir = File(android.os.Environment.getExternalStoragePublicDirectory(android.os.Environment.DIRECTORY_DOWNLOADS), "Zerogram")
-                            val localFile = File(downloadsDir, file.displayName)
-                            if (localFile.exists()) {
-                                localFile.delete()
-                                filesDeleted++
-                            }
-                        }
-                        
-                        // Cleanup TDLib cache for removed transfers.
-                        // If it's a download, we clean up the partial/completed cached copy.
-                        // If it's an upload, we clean up any cached copy TDLib created.
-                        val tFileId = file.telegramFileId
-                        if (tFileId != null) {
-                            val cleanupResult = telegramRepository.deleteLocalFile(tFileId)
-                            if (cleanupResult is AppResult.Failure) {
-                                SecureLogger.e("TransfersViewModel", "Failed to clean up file cache on removal: ${cleanupResult.error.message}")
-                            } else {
-                                SecureLogger.d("TransfersViewModel", "Successfully cleaned up TDLib cache for removed job")
-                            }
-                        }
-                    }
-                    database.transferJobDao().deleteJob(jobId)
-                }
-            }
-            if (filesDeleted > 0) {
-                if (deleteFromVault) {
-                    vaultManager.syncDatabase()
-                }
-                _uiEvents.emit("Removed ${jobIds.size} items and deleted $filesDeleted files.")
+            val result = transferEngine.removeJobs(jobIds, deleteFromVault, deleteFromStorage)
+            if (result.filesDeletedCount > 0) {
+                _uiEvents.emit("Removed ${result.removedCount} items and deleted ${result.filesDeletedCount} files.")
             } else {
-                _uiEvents.emit("Removed ${jobIds.size} items.")
+                _uiEvents.emit("Removed ${result.removedCount} items.")
             }
         }
     }
 
+    fun resolveDownloadedFile(displayName: String): File {
+        return downloadStorage.resolveTargetFile(displayName)
+    }
+
+    fun getDownloadsDirectory(): File {
+        return downloadStorage.getDownloadsDirectory()
+    }
+
     suspend fun getLocationPath(fileId: String, type: String): String {
-        return kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+        return withContext(Dispatchers.IO) {
             if (type == "download") {
-                val downloadsDir = File(android.os.Environment.getExternalStoragePublicDirectory(android.os.Environment.DIRECTORY_DOWNLOADS), "Zerogram")
-                return@withContext downloadsDir.absolutePath
+                downloadStorage.getDownloadsDirectory().absolutePath
             } else {
                 val file = database.fileDao().getFileById(fileId) ?: return@withContext "Unknown"
                 var currentFolderId = file.folderId
@@ -205,13 +164,13 @@ class TransfersViewModel @Inject constructor(
                     }
                 }
                 pathParts.add(0, "All files")
-                return@withContext pathParts.joinToString(" / ")
+                pathParts.joinToString(" / ")
             }
         }
     }
 
     suspend fun getFileFolderId(fileId: String): String? {
-        return kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+        return withContext(Dispatchers.IO) {
             database.fileDao().getFileById(fileId)?.folderId
         }
     }
