@@ -608,9 +608,26 @@ class TransferEngine internal constructor(
         val tempPartFile = downloadStorage.resolveTempPartFile(fileEntity.displayName, jobId)
         val finalTargetFile = downloadStorage.resolveTargetFile(fileEntity.displayName)
         var currentRemoteFileId = fileEntity.telegramFileId.orEmpty()
+        var currentMessageId = fileEntity.telegramMessageId
         var remoteIdChanged = false
         var refreshedMessage = false
         var evictedCorruptCache = false
+
+        suspend fun applyRefreshedReference(newRemoteFileId: String, newMessageId: Long?): Boolean {
+            val remoteChanged = newRemoteFileId.isNotEmpty() && newRemoteFileId != currentRemoteFileId
+            val msgChanged = newMessageId != null && newMessageId != currentMessageId
+            if (!remoteChanged && !msgChanged) return false
+            if (remoteChanged) currentRemoteFileId = newRemoteFileId
+            if (newMessageId != null) currentMessageId = newMessageId
+            remoteIdChanged = true
+            val persistedMsgId = currentMessageId
+            if (persistedMsgId != null && currentRemoteFileId.isNotEmpty()) {
+                fileDao.updateTelegramFileReference(fileEntity.id, persistedMsgId, currentRemoteFileId, System.currentTimeMillis())
+            } else if (currentRemoteFileId.isNotEmpty()) {
+                fileDao.updateTelegramFileId(fileEntity.id, currentRemoteFileId, System.currentTimeMillis())
+            }
+            return true
+        }
 
         var retryCount = 0
         var rateLimitRetries = 0
@@ -659,16 +676,12 @@ class TransferEngine internal constructor(
                         offset = 0L,
                         priority = 32,
                         chatId = storageChatId,
-                        messageId = fileEntity.telegramMessageId
+                        messageId = currentMessageId
                     ).collect { event ->
                         ensureJobRunnable(jobId)
                         when (event) {
                             is DownloadEvent.RemoteFileRefreshed -> {
-                                if (event.remoteFileId.isNotEmpty() && event.remoteFileId != currentRemoteFileId) {
-                                    currentRemoteFileId = event.remoteFileId
-                                    remoteIdChanged = true
-                                    fileDao.updateTelegramFileId(fileEntity.id, event.remoteFileId, System.currentTimeMillis())
-                                }
+                                applyRefreshedReference(event.remoteFileId, event.messageId)
                             }
                             is DownloadEvent.Progress -> {
                                 val now = System.currentTimeMillis()
@@ -828,13 +841,15 @@ class TransferEngine internal constructor(
                         }
                     }
                     is AppError.FileNotFoundError -> {
-                        if (!refreshedMessage && storageChatId != null && fileEntity.telegramMessageId != null) {
+                        if (!refreshedMessage && storageChatId != null && (currentMessageId != null || currentRemoteFileId.isNotBlank())) {
                             refreshedMessage = true
-                            val refreshed = telegramRepository.refreshFileFromMessage(storageChatId, fileEntity.telegramMessageId!!)
+                            val refreshed = telegramRepository.refreshFileFromMessage(
+                                chatId = storageChatId,
+                                messageId = currentMessageId,
+                                fallbackRemoteFileId = currentRemoteFileId
+                            )
                             if (refreshed is AppResult.Success) {
-                                currentRemoteFileId = refreshed.data.remoteFileId
-                                remoteIdChanged = true
-                                fileDao.updateTelegramFileId(fileEntity.id, currentRemoteFileId, System.currentTimeMillis())
+                                applyRefreshedReference(refreshed.data.remoteFileId, refreshed.data.messageId)
                                 continue
                             } else if (refreshed is AppResult.Failure && refreshed.error is AppError.FileNotFoundError) {
                                 transferJobDao.markJobFailed(jobId, retryCount, refreshed.error.message, System.currentTimeMillis())
@@ -847,14 +862,16 @@ class TransferEngine internal constructor(
                         }
                     }
                     else -> {
-                        // Refresh file reference once on generic errors too if message ID is available
-                        if (!refreshedMessage && storageChatId != null && fileEntity.telegramMessageId != null) {
+                        // Refresh file reference once on generic errors too if chat/message or remote ID is available
+                        if (!refreshedMessage && storageChatId != null && (currentMessageId != null || currentRemoteFileId.isNotBlank())) {
                             refreshedMessage = true
-                            val refreshed = telegramRepository.refreshFileFromMessage(storageChatId, fileEntity.telegramMessageId!!)
-                            if (refreshed is AppResult.Success && refreshed.data.remoteFileId != currentRemoteFileId) {
-                                currentRemoteFileId = refreshed.data.remoteFileId
-                                remoteIdChanged = true
-                                fileDao.updateTelegramFileId(fileEntity.id, currentRemoteFileId, System.currentTimeMillis())
+                            val refreshed = telegramRepository.refreshFileFromMessage(
+                                chatId = storageChatId,
+                                messageId = currentMessageId,
+                                fallbackRemoteFileId = currentRemoteFileId
+                            )
+                            if (refreshed is AppResult.Success) {
+                                applyRefreshedReference(refreshed.data.remoteFileId, refreshed.data.messageId)
                             }
                         }
                     }

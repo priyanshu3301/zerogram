@@ -5,6 +5,13 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.4.1] - 2026-12-02
+
+### Fixed
+- Fixed TDLib downloads prematurely failing at `0 B` with `"Telegram download stopped unexpectedly"` by running `TdApi.DownloadFile` synchronously (`synchronous = true`) while streaming progress via per-file update channels and surfacing exact TDLib errors.
+- Updated `TDLibClient.uploadDocument` to await `UpdateMessageSendSucceeded` / `UpdateMessageSendFailed` so persisted files store the real server `message.id` and confirmed `remote.id` instead of temporary pending message IDs.
+- Added fallback message-history lookup by immutable `remote.uniqueId` in `refreshFileFromMessage` and persisted recovered `telegram_message_id` / `telegram_file_id` references in `TransferEngine` when existing records carry stale pending IDs or expired file references.
+
 ## [1.4.0] - 2026-12-02
 
 ### Added

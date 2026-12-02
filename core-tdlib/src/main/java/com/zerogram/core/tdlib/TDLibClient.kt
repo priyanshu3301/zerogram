@@ -38,6 +38,7 @@ import java.io.File
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 import javax.inject.Inject
 import javax.inject.Singleton
 
@@ -84,6 +85,9 @@ class TDLibClient @Inject constructor(
     /** Lossless per-file update channels keyed by TDLib local file ID so downloads never miss completion. */
     private val perFileUpdateChannels = ConcurrentHashMap<Int, CopyOnWriteArrayList<Channel<TdApi.UpdateFile>>>()
 
+    /** Lossless per-chat send-status channels so uploads resolve the final server message ID. */
+    private val perChatSendChannels = ConcurrentHashMap<Long, CopyOnWriteArrayList<Channel<TdApi.Update>>>()
+
     private val client: Client by lazy {
         loadLibrary()
         Client.create(this, null, null)
@@ -114,6 +118,8 @@ class TDLibClient @Inject constructor(
                 }
                 _fileUpdates.tryEmit(result)
             }
+            is TdApi.UpdateMessageSendSucceeded -> dispatchSendUpdate(result.message.chatId, result)
+            is TdApi.UpdateMessageSendFailed -> dispatchSendUpdate(result.message.chatId, result)
         }
     }
 
@@ -290,6 +296,27 @@ class TDLibClient @Inject constructor(
 
     // --- File transfer ---
 
+    private fun mapTdError(code: Int, message: String?, isUpload: Boolean = false): AppError {
+        val msg = message.orEmpty()
+        return when (code) {
+            420 -> {
+                val waitSeconds = Regex("""(\d+)""").find(msg)?.groupValues?.get(1)?.toIntOrNull() ?: 30
+                AppError.RateLimitError("Rate limited by Telegram", waitSeconds)
+            }
+            404 -> {
+                if (isUpload) {
+                    AppError.NetworkError("Upload failed ($code): $msg", isRetryable = true)
+                } else {
+                    AppError.FileNotFoundError("Telegram file not found: $msg", isMissingRemotely = true)
+                }
+            }
+            else -> {
+                val prefix = if (isUpload) "Upload failed" else "Download failed"
+                AppError.NetworkError("$prefix ($code): $msg", isRetryable = !(isUpload && code == 400))
+            }
+        }
+    }
+
     override fun uploadDocument(localPath: String, storageChatId: Long, caption: String?): Flow<UploadEvent> = callbackFlow {
         val document = TdApi.InputMessageDocument().apply {
             this.document = TdApi.InputDocument(TdApi.InputFileLocal(localPath), null, false)
@@ -302,17 +329,31 @@ class TDLibClient @Inject constructor(
             inputMessageContent = document
         }
 
-        var trackedFileId: Int? = null
-        var sentMessageId: Long? = null
-        var isCompleted = false
+        val trackedFileId = AtomicReference<Int?>(null)
+        val pendingMessageId = AtomicReference<Long?>(null)
+        val confirmedMessageId = AtomicReference<Long?>(null)
+        val awaitingSendConfirmation = AtomicBoolean(true)
+        val completed = AtomicBoolean(false)
 
-        // Collect file update events in a coroutine.
-        // IMPORTANT: TDLib's native callback thread can emit an UpdateFile the instant the
-        // SendMessage request is dispatched (this happens routinely for small/fast files).
-        // _fileUpdates has replay = 0, so any event emitted while there are zero subscribers
-        // is dropped forever — not buffered, regardless of extraBufferCapacity. We use
-        // onSubscription + a CompletableDeferred so we can await actual subscription before
-        // issuing the request below, closing that race window.
+        val sendChannel = Channel<TdApi.Update>(Channel.UNLIMITED)
+        registerPerChatSendListener(storageChatId, sendChannel)
+
+        fun completeUpload(messageId: Long, remoteFileId: String) {
+            if (completed.compareAndSet(false, true)) {
+                trySend(UploadEvent.Completed(messageId = messageId, remoteFileId = remoteFileId))
+                close()
+            }
+        }
+
+        fun failUpload(error: AppError) {
+            if (completed.compareAndSet(false, true)) {
+                trySend(UploadEvent.Failed(error))
+                close()
+            }
+        }
+
+        // Collect file update events and send-confirmation updates before issuing SendMessage
+        // so fast/deduplicated uploads or immediate confirmations are never dropped.
         val subscribed = CompletableDeferred<Unit>()
         val fileUpdateJob = launch {
             var lastEmitTime = 0L
@@ -320,134 +361,216 @@ class TDLibClient @Inject constructor(
                 .onSubscription { subscribed.complete(Unit) }
                 .collect { update ->
                     val file = update.file
-                    val targetId = trackedFileId ?: return@collect
+                    val targetId = trackedFileId.get() ?: return@collect
                     if (file.id != targetId) return@collect
 
-                    // Emit progress (Throttled to 300ms)
                     val totalSize = maxOf(file.size, file.expectedSize, 0L)
                     if (totalSize > 0) {
                         val now = System.currentTimeMillis()
-                        if (now - lastEmitTime >= 300) {
-                            trySend(UploadEvent.Progress(
-                                uploadedBytes = file.remote.uploadedSize,
-                                totalBytes = totalSize
-                            ))
+                        val uploaded = if (file.remote.isUploadingCompleted) totalSize else file.remote.uploadedSize
+                        if (file.remote.isUploadingCompleted || now - lastEmitTime >= 300) {
+                            trySend(UploadEvent.Progress(uploadedBytes = uploaded, totalBytes = totalSize))
                             lastEmitTime = now
                         }
                     }
 
-                    // Check completion
-                    if (file.remote.isUploadingCompleted) {
-                        val msgId = sentMessageId
+                    // Only emit Completed early if the message is no longer pending server confirmation;
+                    // otherwise wait for UpdateMessageSendSucceeded so we persist the real server messageId.
+                    if (!awaitingSendConfirmation.get() && file.remote.isUploadingCompleted && file.remote.id.isNotBlank()) {
+                        val msgId = confirmedMessageId.get() ?: pendingMessageId.get()
                         if (msgId != null) {
-                            isCompleted = true
-                            trySend(UploadEvent.Completed(
-                                messageId = msgId,
-                                remoteFileId = file.remote.id
-                            ))
-                            close()
+                            completeUpload(msgId, file.remote.id)
                         }
                     }
                 }
         }
         subscribed.await()
 
-        // Send the message
+        val sendStartResult = CompletableDeferred<TdApi.Object?>()
         client.send(request) { result ->
-            when (result) {
+            sendStartResult.complete(result)
+        }
+
+        val sendUpdateJob = launch {
+            when (val result = sendStartResult.await()) {
                 is TdApi.Message -> {
-                    sentMessageId = result.id
+                    pendingMessageId.set(result.id)
                     val content = result.content
-                    if (content is TdApi.MessageDocument) {
-                        trackedFileId = content.document.document.id
-                        val file = content.document.document
-                        if (file.remote.isUploadingCompleted) {
-                            isCompleted = true
-                            trySend(UploadEvent.Completed(
-                                messageId = result.id,
-                                remoteFileId = file.remote.id
-                            ))
-                            close()
+                    val docFile = (content as? TdApi.MessageDocument)?.document?.document
+                    if (docFile != null) {
+                        trackedFileId.set(docFile.id)
+                    }
+                    if (result.sendingState == null) {
+                        confirmedMessageId.set(result.id)
+                        awaitingSendConfirmation.set(false)
+                        if (docFile != null && docFile.remote.isUploadingCompleted && docFile.remote.id.isNotBlank()) {
+                            completeUpload(result.id, docFile.remote.id)
+                            return@launch
+                        }
+                    }
+                    val targetMsgId = result.id
+                    for (update in sendChannel) {
+                        when (update) {
+                            is TdApi.UpdateMessageSendSucceeded -> {
+                                if (update.oldMessageId != targetMsgId) continue
+                                val msg = update.message
+                                val doc = (msg.content as? TdApi.MessageDocument)?.document?.document
+                                val remoteId = doc?.remote?.id.orEmpty()
+                                confirmedMessageId.set(msg.id)
+                                awaitingSendConfirmation.set(false)
+                                if (remoteId.isNotBlank()) {
+                                    completeUpload(msg.id, remoteId)
+                                    break
+                                }
+                            }
+                            is TdApi.UpdateMessageSendFailed -> {
+                                if (update.oldMessageId != targetMsgId) continue
+                                failUpload(mapTdError(update.error.code, update.error.message, isUpload = true))
+                                break
+                            }
+                            else -> Unit
                         }
                     }
                 }
                 is TdApi.Error -> {
-                    val appError = if (result.code == 420) {
-                        val waitSeconds = Regex("""(\d+)""").find(result.message)?.groupValues?.get(1)?.toIntOrNull() ?: 30
-                        AppError.RateLimitError("Rate limited by Telegram", waitSeconds)
-                    } else {
-                        AppError.NetworkError("Upload failed: ${result.message}", result.code != 400)
-                    }
-                    trySend(UploadEvent.Failed(appError))
-                    close()
+                    failUpload(mapTdError(result.code, result.message, isUpload = true))
+                }
+                else -> {
+                    failUpload(AppError.NetworkError("Unexpected TDLib response for SendMessage", isRetryable = true))
                 }
             }
         }
 
         awaitClose {
             fileUpdateJob.cancel()
-            val msgId = sentMessageId
-            if (msgId != null && !isCompleted) {
+            sendUpdateJob.cancel()
+            unregisterPerChatSendListener(storageChatId, sendChannel)
+            sendChannel.close()
+            val msgId = confirmedMessageId.get() ?: pendingMessageId.get()
+            if (msgId != null && !completed.get()) {
                 client.send(TdApi.DeleteMessages(storageChatId, longArrayOf(msgId), true)) { }
             }
         }
     }
 
-    override suspend fun refreshFileFromMessage(chatId: Long, messageId: Long): AppResult<RefreshedTelegramFile> =
-        withContext(Dispatchers.IO) {
-            var messageRes = client.sendSuspend<TdApi.Message>(
-                TdApi.GetMessage().apply {
+    private suspend fun findDocumentInChatByRemoteUniqueId(
+        chatId: Long,
+        remoteFileId: String
+    ): RefreshedTelegramFile? {
+        val remoteFileRes = client.sendSuspend<TdApi.File>(TdApi.GetRemoteFile(remoteFileId, null))
+        val targetUniqueId = (remoteFileRes as? AppResult.Success)?.data?.remote?.uniqueId.orEmpty()
+        if (targetUniqueId.isBlank()) return null
+
+        client.sendSuspend<TdApi.Chat>(TdApi.GetChat().apply { this.chatId = chatId })
+
+        var fromMessageId = 0L
+        repeat(25) {
+            val historyRes = client.sendSuspend<TdApi.Messages>(
+                TdApi.GetChatHistory().apply {
                     this.chatId = chatId
-                    this.messageId = messageId
+                    this.fromMessageId = fromMessageId
+                    this.offset = 0
+                    this.limit = 100
+                    this.onlyLocal = false
                 }
             )
-            if (messageRes is AppResult.Failure) {
-                // Ensure the chat is loaded in TDLib before retrying GetMessage (important on fresh sessions)
-                client.sendSuspend<TdApi.Chat>(TdApi.GetChat().apply { this.chatId = chatId })
-                messageRes = client.sendSuspend<TdApi.Message>(
+            val messages = (historyRes as? AppResult.Success)?.data?.messages ?: return null
+            if (messages.isEmpty()) return null
+            for (msg in messages) {
+                val doc = (msg.content as? TdApi.MessageDocument)?.document?.document ?: continue
+                if (doc.remote.uniqueId == targetUniqueId) {
+                    val total = maxOf(doc.size, doc.expectedSize, 0L)
+                    return RefreshedTelegramFile(
+                        localFileId = doc.id,
+                        remoteFileId = doc.remote.id,
+                        sizeBytes = total,
+                        messageId = msg.id
+                    )
+                }
+            }
+            val oldestId = messages.last().id
+            if (oldestId == fromMessageId) return null
+            fromMessageId = oldestId
+        }
+        return null
+    }
+
+    override suspend fun refreshFileFromMessage(
+        chatId: Long,
+        messageId: Long?,
+        fallbackRemoteFileId: String?
+    ): AppResult<RefreshedTelegramFile> =
+        withContext(Dispatchers.IO) {
+            var notFoundError: AppError.FileNotFoundError? = null
+
+            if (messageId != null) {
+                var messageRes = client.sendSuspend<TdApi.Message>(
                     TdApi.GetMessage().apply {
                         this.chatId = chatId
                         this.messageId = messageId
                     }
                 )
-            }
+                if (messageRes is AppResult.Failure) {
+                    // Ensure the chat is loaded in TDLib before retrying GetMessage (important on fresh sessions)
+                    client.sendSuspend<TdApi.Chat>(TdApi.GetChat().apply { this.chatId = chatId })
+                    messageRes = client.sendSuspend<TdApi.Message>(
+                        TdApi.GetMessage().apply {
+                            this.chatId = chatId
+                            this.messageId = messageId
+                        }
+                    )
+                }
 
-            when (messageRes) {
-                is AppResult.Failure -> {
-                    val msg = messageRes.error.message
-                    if (msg.contains("404") || msg.contains("Not Found", ignoreCase = true)) {
-                        AppResult.Failure(
-                            AppError.FileNotFoundError(
+                when (messageRes) {
+                    is AppResult.Success -> {
+                        val content = messageRes.data.content
+                        return@withContext if (content is TdApi.MessageDocument) {
+                            val doc = content.document.document
+                            val total = maxOf(doc.size, doc.expectedSize, 0L)
+                            AppResult.Success(
+                                RefreshedTelegramFile(
+                                    localFileId = doc.id,
+                                    remoteFileId = doc.remote.id,
+                                    sizeBytes = total,
+                                    messageId = messageRes.data.id
+                                )
+                            )
+                        } else {
+                            AppResult.Failure(
+                                AppError.FileNotFoundError(
+                                    "Telegram message does not contain a document",
+                                    isMissingRemotely = true
+                                )
+                            )
+                        }
+                    }
+                    is AppResult.Failure -> {
+                        val msg = messageRes.error.message
+                        if (msg.contains("404") || msg.contains("Not Found", ignoreCase = true)) {
+                            notFoundError = AppError.FileNotFoundError(
                                 "File message was deleted or is missing from the storage channel",
                                 isMissingRemotely = true
                             )
-                        )
-                    } else {
-                        messageRes
-                    }
-                }
-                is AppResult.Success -> {
-                    val content = messageRes.data.content
-                    if (content is TdApi.MessageDocument) {
-                        val doc = content.document.document
-                        val total = maxOf(doc.size, doc.expectedSize, 0L)
-                        AppResult.Success(
-                            RefreshedTelegramFile(
-                                localFileId = doc.id,
-                                remoteFileId = doc.remote.id,
-                                sizeBytes = total
-                            )
-                        )
-                    } else {
-                        AppResult.Failure(
-                            AppError.FileNotFoundError(
-                                "Telegram message does not contain a document",
-                                isMissingRemotely = true
-                            )
-                        )
+                        } else if (fallbackRemoteFileId.isNullOrBlank()) {
+                            return@withContext messageRes
+                        }
                     }
                 }
             }
+
+            if (!fallbackRemoteFileId.isNullOrBlank()) {
+                val recovered = findDocumentInChatByRemoteUniqueId(chatId, fallbackRemoteFileId)
+                if (recovered != null) {
+                    return@withContext AppResult.Success(recovered)
+                }
+            }
+
+            AppResult.Failure(
+                notFoundError ?: AppError.FileNotFoundError(
+                    "File message was deleted or is missing from the storage channel",
+                    isMissingRemotely = true
+                )
+            )
         }
 
     private fun registerPerFileListener(fileId: Int, channel: Channel<TdApi.UpdateFile>) {
@@ -460,6 +583,25 @@ class TDLibClient @Inject constructor(
         list.remove(channel)
         if (list.isEmpty()) {
             perFileUpdateChannels.remove(fileId, list)
+        }
+    }
+
+    private fun registerPerChatSendListener(chatId: Long, channel: Channel<TdApi.Update>) {
+        val list = perChatSendChannels.computeIfAbsent(chatId) { CopyOnWriteArrayList() }
+        list.add(channel)
+    }
+
+    private fun unregisterPerChatSendListener(chatId: Long, channel: Channel<TdApi.Update>) {
+        val list = perChatSendChannels[chatId] ?: return
+        list.remove(channel)
+        if (list.isEmpty()) {
+            perChatSendChannels.remove(chatId, list)
+        }
+    }
+
+    private fun dispatchSendUpdate(chatId: Long, update: TdApi.Update) {
+        perChatSendChannels[chatId]?.forEach { channel ->
+            channel.trySend(update)
         }
     }
 
@@ -478,6 +620,7 @@ class TDLibClient @Inject constructor(
     ): Flow<DownloadEvent> = callbackFlow {
         val effectivePriority = priority.coerceIn(1, 32)
         var resolvedFile: TdApi.File? = null
+        var activeRemoteId = telegramFileId
 
         if (telegramFileId.isNotBlank()) {
             val remoteFileRes = client.sendSuspend<TdApi.File>(
@@ -491,12 +634,19 @@ class TDLibClient @Inject constructor(
             }
         }
 
+        if (resolvedFile != null && resolvedFile.local.isDownloadingCompleted && isValidLocalFile(resolvedFile.local.path)) {
+            trySend(DownloadEvent.Completed(resolvedFile.local.path))
+            close()
+            return@callbackFlow
+        }
+
         // If GetRemoteFile failed or TDLib says the file isn't downloadable, refresh via the source message.
-        if ((resolvedFile == null || !resolvedFile.local.canBeDownloaded) && chatId != null && messageId != null) {
-            when (val refreshed = refreshFileFromMessage(chatId, messageId)) {
+        if ((resolvedFile == null || !resolvedFile.local.canBeDownloaded) && chatId != null && (messageId != null || telegramFileId.isNotBlank())) {
+            when (val refreshed = refreshFileFromMessage(chatId, messageId, telegramFileId)) {
                 is AppResult.Success -> {
                     val ref = refreshed.data
-                    trySend(DownloadEvent.RemoteFileRefreshed(ref.remoteFileId, ref.sizeBytes))
+                    activeRemoteId = ref.remoteFileId
+                    trySend(DownloadEvent.RemoteFileRefreshed(ref.remoteFileId, ref.sizeBytes, ref.messageId))
                     val getFileRes = client.sendSuspend<TdApi.File>(TdApi.GetFile(ref.localFileId))
                     if (getFileRes is AppResult.Success) {
                         resolvedFile = getFileRes.data
@@ -508,6 +658,26 @@ class TDLibClient @Inject constructor(
                         close()
                         return@callbackFlow
                     }
+                }
+            }
+        } else if (resolvedFile != null && chatId != null && messageId != null) {
+            // Opportunistically load the source message so TDLib attaches FileSourceMessage
+            // for automatic FILE_REFERENCE_EXPIRED repair during DownloadFile.
+            var msgRes = client.sendSuspend<TdApi.Message>(TdApi.GetMessage(chatId, messageId))
+            if (msgRes is AppResult.Failure) {
+                client.sendSuspend<TdApi.Chat>(TdApi.GetChat().apply { this.chatId = chatId })
+                msgRes = client.sendSuspend<TdApi.Message>(TdApi.GetMessage(chatId, messageId))
+            }
+            if (msgRes is AppResult.Success) {
+                val content = msgRes.data.content
+                if (content is TdApi.MessageDocument) {
+                    val doc = content.document.document
+                    if (doc.remote.id.isNotBlank() && doc.remote.id != activeRemoteId) {
+                        activeRemoteId = doc.remote.id
+                        val total = maxOf(doc.size, doc.expectedSize, 0L)
+                        trySend(DownloadEvent.RemoteFileRefreshed(doc.remote.id, total, msgRes.data.id))
+                    }
+                    resolvedFile = doc
                 }
             }
         }
@@ -527,17 +697,18 @@ class TDLibClient @Inject constructor(
                 return@callbackFlow
             } else {
                 client.sendSuspend<TdApi.Ok>(TdApi.DeleteFile(initialFile.id))
-                val reResolved = if (telegramFileId.isNotBlank()) {
-                    client.sendSuspend<TdApi.File>(TdApi.GetRemoteFile(telegramFileId, null))
+                val reResolved = if (activeRemoteId.isNotBlank()) {
+                    client.sendSuspend<TdApi.File>(TdApi.GetRemoteFile(activeRemoteId, null))
                 } else {
                     AppResult.Failure(AppError.UnknownError("Empty remoteFileId"))
                 }
                 if (reResolved is AppResult.Success) {
                     initialFile = reResolved.data
-                } else if (chatId != null && messageId != null) {
-                    val refreshed = refreshFileFromMessage(chatId, messageId)
+                } else if (chatId != null && (messageId != null || telegramFileId.isNotBlank())) {
+                    val refreshed = refreshFileFromMessage(chatId, messageId, activeRemoteId.ifBlank { telegramFileId })
                     if (refreshed is AppResult.Success) {
-                        trySend(DownloadEvent.RemoteFileRefreshed(refreshed.data.remoteFileId, refreshed.data.sizeBytes))
+                        activeRemoteId = refreshed.data.remoteFileId
+                        trySend(DownloadEvent.RemoteFileRefreshed(refreshed.data.remoteFileId, refreshed.data.sizeBytes, refreshed.data.messageId))
                         val f = client.sendSuspend<TdApi.File>(TdApi.GetFile(refreshed.data.localFileId))
                         if (f is AppResult.Success) initialFile = f.data
                     }
@@ -562,6 +733,7 @@ class TDLibClient @Inject constructor(
         val updateChannel = Channel<TdApi.UpdateFile>(Channel.UNLIMITED)
         registerPerFileListener(fileId, updateChannel)
         val completed = AtomicBoolean(false)
+        val tdlibSettled = AtomicBoolean(false)
 
         val coordinatorJob = launch {
             val pollTicker = Channel<Unit>(Channel.CONFLATED)
@@ -578,6 +750,7 @@ class TDLibClient @Inject constructor(
                 if (precheck is AppResult.Success && precheck.data.local.isDownloadingCompleted) {
                     if (isValidLocalFile(precheck.data.local.path)) {
                         completed.set(true)
+                        tdlibSettled.set(true)
                         trySend(DownloadEvent.Completed(precheck.data.local.path))
                         close()
                         return@launch
@@ -586,160 +759,127 @@ class TDLibClient @Inject constructor(
                     }
                 }
 
-                val downloadStartResult = CompletableDeferred<TdApi.Object?>()
+                // Use synchronous = true so TDLib keeps this request open across internal startup,
+                // chunk scheduling, and file-reference repairs, and surfaces the exact TdApi.Error
+                // if the download actually fails. Progress continues streaming via updateChannel.
+                val downloadResult = CompletableDeferred<TdApi.Object?>()
                 val request = TdApi.DownloadFile().apply {
                     this.fileId = fileId
                     this.priority = effectivePriority
                     this.offset = offset
                     this.limit = 0
-                    this.synchronous = false
+                    this.synchronous = true
                 }
                 client.send(request) { result ->
-                    downloadStartResult.complete(result)
+                    downloadResult.complete(result)
                 }
 
-                var startHandled = false
-                var downloadConfirmed = false
                 var lastEmitTime = 0L
                 var maxDownloadedBytes = -1L
                 var lastDataAdvanceMs = System.currentTimeMillis()
                 var terminal = false
 
-                suspend fun inspectFileState(file: TdApi.File, fromPollOrStart: Boolean): Boolean {
+                fun handleActiveProgress(file: TdApi.File) {
                     val local = file.local
                     val totalBytes = maxOf(file.size, file.expectedSize, 0L)
-
-                    if (local.isDownloadingCompleted) {
-                        if (isValidLocalFile(local.path)) {
-                            completed.set(true)
-                            trySend(DownloadEvent.Completed(local.path))
-                            return true
-                        } else if (downloadConfirmed || fromPollOrStart) {
-                            client.sendSuspend<TdApi.Ok>(TdApi.DeleteFile(fileId))
-                            trySend(
-                                DownloadEvent.Failed(
-                                    AppError.NetworkError("Cached file missing on disk, retrying download", isRetryable = true)
-                                )
-                            )
-                            return true
-                        }
-                        return false
+                    val now = System.currentTimeMillis()
+                    if (local.downloadedSize > maxDownloadedBytes) {
+                        maxDownloadedBytes = local.downloadedSize
+                        lastDataAdvanceMs = now
                     }
-
-                    if (local.isDownloadingActive) {
-                        downloadConfirmed = true
-                        val now = System.currentTimeMillis()
-                        if (local.downloadedSize > maxDownloadedBytes) {
-                            maxDownloadedBytes = local.downloadedSize
-                            lastDataAdvanceMs = now
-                        }
-                        if (lastEmitTime == 0L || now - lastEmitTime >= 250L) {
-                            trySend(DownloadEvent.Progress(local.downloadedSize, totalBytes))
-                            lastEmitTime = now
-                        }
-                        return false
+                    if (lastEmitTime == 0L || now - lastEmitTime >= 250L) {
+                        trySend(DownloadEvent.Progress(local.downloadedSize, totalBytes))
+                        lastEmitTime = now
                     }
-
-                    // !isDownloadingActive && !isDownloadingCompleted
-                    if (downloadConfirmed || fromPollOrStart) {
-                        val verified = if (!fromPollOrStart) {
-                            (client.sendSuspend<TdApi.File>(TdApi.GetFile(fileId)) as? AppResult.Success)?.data ?: file
-                        } else {
-                            file
-                        }
-                        if (verified.local.isDownloadingCompleted && isValidLocalFile(verified.local.path)) {
-                            completed.set(true)
-                            trySend(DownloadEvent.Completed(verified.local.path))
-                            return true
-                        }
-                        if (verified.local.isDownloadingActive) {
-                            downloadConfirmed = true
-                            return false
-                        }
-                        val err = if (!verified.local.canBeDownloaded) {
-                            AppError.FileNotFoundError("File is no longer downloadable from Telegram", isMissingRemotely = true)
-                        } else {
-                            AppError.NetworkError("Telegram download stopped unexpectedly", isRetryable = true)
-                        }
-                        trySend(DownloadEvent.Failed(err))
-                        return true
-                    }
-                    return false
                 }
 
                 while (isActive && !terminal) {
                     select<Unit> {
-                        if (!startHandled) {
-                            downloadStartResult.onAwait { result ->
-                                startHandled = true
-                                when (result) {
-                                    is TdApi.Error -> {
-                                        val appError = when {
-                                            result.code == 420 -> {
-                                                val waitSeconds = Regex("""(\d+)""").find(result.message)?.groupValues?.get(1)?.toIntOrNull() ?: 30
-                                                AppError.RateLimitError("Rate limited by Telegram", waitSeconds)
-                                            }
-                                            result.code == 404 -> {
-                                                AppError.FileNotFoundError("Telegram file not found: ${result.message}", isMissingRemotely = true)
-                                            }
-                                            else -> {
-                                                AppError.NetworkError("Download failed (${result.code}): ${result.message}", isRetryable = true)
-                                            }
+                        downloadResult.onAwait { result ->
+                            tdlibSettled.set(true)
+                            terminal = true
+                            when (result) {
+                                is TdApi.Error -> {
+                                    SecureLogger.w("TDLibClient", "DownloadFile failed (${result.code}): ${result.message}")
+                                    trySend(DownloadEvent.Failed(mapTdError(result.code, result.message)))
+                                }
+                                is TdApi.File -> {
+                                    val local = result.local
+                                    if (local.isDownloadingCompleted) {
+                                        if (isValidLocalFile(local.path)) {
+                                            completed.set(true)
+                                            trySend(DownloadEvent.Completed(local.path))
+                                        } else {
+                                            client.sendSuspend<TdApi.Ok>(TdApi.DeleteFile(fileId))
+                                            trySend(
+                                                DownloadEvent.Failed(
+                                                    AppError.NetworkError("Cached file missing on disk, retrying download", isRetryable = true)
+                                                )
+                                            )
                                         }
-                                        trySend(DownloadEvent.Failed(appError))
-                                        terminal = true
-                                    }
-                                    is TdApi.File -> {
-                                        downloadConfirmed = true
-                                        lastDataAdvanceMs = System.currentTimeMillis()
-                                        if (inspectFileState(result, fromPollOrStart = true)) {
-                                            terminal = true
+                                    } else {
+                                        val err = if (!local.canBeDownloaded) {
+                                            AppError.FileNotFoundError("File is no longer downloadable from Telegram", isMissingRemotely = true)
+                                        } else {
+                                            AppError.NetworkError("Telegram download stopped unexpectedly", isRetryable = true)
                                         }
+                                        trySend(DownloadEvent.Failed(err))
                                     }
-                                    else -> {
-                                        trySend(DownloadEvent.Failed(AppError.NetworkError("Unexpected TDLib response for DownloadFile", isRetryable = true)))
-                                        terminal = true
-                                    }
+                                }
+                                else -> {
+                                    trySend(DownloadEvent.Failed(AppError.NetworkError("Unexpected TDLib response for DownloadFile", isRetryable = true)))
                                 }
                             }
                         }
 
                         updateChannel.onReceive { update ->
-                            if (inspectFileState(update.file, fromPollOrStart = false)) {
+                            val local = update.file.local
+                            if (local.isDownloadingCompleted && isValidLocalFile(local.path)) {
+                                completed.set(true)
+                                tdlibSettled.set(true)
+                                trySend(DownloadEvent.Completed(local.path))
                                 terminal = true
+                            } else if (local.isDownloadingActive) {
+                                handleActiveProgress(update.file)
                             }
                         }
 
                         pollTicker.onReceive {
-                            if (startHandled) {
-                                val polled = client.sendSuspend<TdApi.File>(TdApi.GetFile(fileId))
-                                if (polled is AppResult.Success) {
-                                    if (inspectFileState(polled.data, fromPollOrStart = true)) {
-                                        terminal = true
-                                        return@onReceive
-                                    }
+                            val polled = client.sendSuspend<TdApi.File>(TdApi.GetFile(fileId))
+                            if (polled is AppResult.Success) {
+                                val file = polled.data
+                                if (file.local.isDownloadingCompleted && isValidLocalFile(file.local.path)) {
+                                    completed.set(true)
+                                    tdlibSettled.set(true)
+                                    trySend(DownloadEvent.Completed(file.local.path))
+                                    terminal = true
+                                    return@onReceive
                                 }
-                                val conn = _connectionState.value
-                                val auth = _authState.value
-                                val isOnlineAndReady = auth == TelegramAuthState.READY &&
-                                    (conn == TelegramConnectionState.CONNECTED || conn == TelegramConnectionState.UPDATING)
-                                if (isOnlineAndReady) {
-                                    val elapsedSinceAdvance = System.currentTimeMillis() - lastDataAdvanceMs
-                                    if (elapsedSinceAdvance > DOWNLOAD_STALL_TIMEOUT_MS) {
-                                        trySend(
-                                            DownloadEvent.Failed(
-                                                AppError.NetworkError(
-                                                    "Download stalled (no progress for ${DOWNLOAD_STALL_TIMEOUT_MS / 1000}s)",
-                                                    isRetryable = true
-                                                )
+                                if (file.local.isDownloadingActive) {
+                                    handleActiveProgress(file)
+                                }
+                            }
+
+                            val conn = _connectionState.value
+                            val auth = _authState.value
+                            val isOnlineAndReady = auth == TelegramAuthState.READY &&
+                                (conn == TelegramConnectionState.CONNECTED || conn == TelegramConnectionState.UPDATING)
+                            if (isOnlineAndReady) {
+                                val elapsedSinceAdvance = System.currentTimeMillis() - lastDataAdvanceMs
+                                if (elapsedSinceAdvance > DOWNLOAD_STALL_TIMEOUT_MS) {
+                                    trySend(
+                                        DownloadEvent.Failed(
+                                            AppError.NetworkError(
+                                                "Download stalled (no progress for ${DOWNLOAD_STALL_TIMEOUT_MS / 1000}s)",
+                                                isRetryable = true
                                             )
                                         )
-                                        terminal = true
-                                    }
-                                } else {
-                                    // Pause stall timer while waiting for network or connection.
-                                    lastDataAdvanceMs = System.currentTimeMillis()
+                                    )
+                                    terminal = true
                                 }
+                            } else {
+                                // Pause stall timer while waiting for network or connection.
+                                lastDataAdvanceMs = System.currentTimeMillis()
                             }
                         }
                     }
@@ -755,7 +895,7 @@ class TDLibClient @Inject constructor(
             coordinatorJob.cancel()
             unregisterPerFileListener(fileId, updateChannel)
             updateChannel.close()
-            if (!completed.get()) {
+            if (!completed.get() && !tdlibSettled.get()) {
                 client.send(TdApi.CancelDownloadFile(fileId, false)) { }
             }
         }

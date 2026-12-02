@@ -299,6 +299,45 @@ class TransferEngineTest {
     }
 
     @Test
+    fun retryableGenericError_refreshesStaleMessageAndRemoteIdAndSyncs(): Unit = runBlocking {
+        val payload = "recovered-after-network-error".toByteArray()
+        val encryptedFile = File(storage.getTdlibFilesDir(), "recovered.enc")
+        cryptoManager.encryptStream(ByteArrayInputStream(payload), encryptedFile, vaultKey)
+        telegramRepo.remoteFiles["fresh_remote_id"] = encryptedFile
+        telegramRepo.refreshedByFallbackRemote["stale_remote_id"] = RefreshedTelegramFile(
+            localFileId = 88,
+            remoteFileId = "fresh_remote_id",
+            sizeBytes = encryptedFile.length(),
+            messageId = 987654L
+        )
+
+        val entity = FileEntity(
+            id = "f_stale_msg",
+            folderId = null,
+            displayName = "recovered.txt",
+            mimeType = "text/plain",
+            sizeBytes = payload.size.toLong(),
+            encryptedSizeBytes = encryptedFile.length(),
+            checksum = null,
+            telegramMessageId = 1048577L,
+            telegramFileId = "stale_remote_id",
+            uploadStatus = "completed",
+            createdAt = 1000L,
+            updatedAt = 1000L
+        )
+        fileDao.insertFile(entity)
+
+        engine.enqueueOrOpenFile(entity.id)
+        awaitJobStatus(entity.id, "completed")
+
+        assertArrayEquals(payload, storage.resolveTargetFile("recovered.txt").readBytes())
+        val updated = fileDao.getFileById(entity.id)!!
+        assertEquals("fresh_remote_id", updated.telegramFileId)
+        assertEquals(987654L, updated.telegramMessageId)
+        assertEquals(1, vaultManager.syncCalls.get())
+    }
+
+    @Test
     fun rateLimitError_waitsAndRetriesWithoutBurningFailureBudget(): Unit = runBlocking {
         val payload = "rate-limited-payload".toByteArray()
         val file = prepareEncryptedRemoteFile("f_rl", "rl.txt", payload)
@@ -380,6 +419,7 @@ class TransferEngineTest {
         val connectionState = MutableStateFlow(TelegramConnectionState.CONNECTED)
         val remoteFiles = ConcurrentHashMap<String, File>()
         val refreshedByMessage = ConcurrentHashMap<Long, RefreshedTelegramFile>()
+        val refreshedByFallbackRemote = ConcurrentHashMap<String, RefreshedTelegramFile>()
         val downloadGates = ConcurrentHashMap<String, CompletableDeferred<Unit>>()
         val failOnceWithRateLimit = java.util.Collections.synchronizedSet(mutableSetOf<String>())
 
@@ -411,7 +451,12 @@ class TransferEngineTest {
             }
             val file = remoteFiles[telegramFileId]
             if (file == null) {
-                emit(DownloadEvent.Failed(AppError.FileNotFoundError("Missing remote file $telegramFileId", isMissingRemotely = true)))
+                val err = if (refreshedByFallbackRemote.containsKey(telegramFileId)) {
+                    AppError.NetworkError("Download failed (400): Can't download file: have no valid file reference", isRetryable = true)
+                } else {
+                    AppError.FileNotFoundError("Missing remote file $telegramFileId", isMissingRemotely = true)
+                }
+                emit(DownloadEvent.Failed(err))
                 return@flow
             }
             val len = file.length()
@@ -421,8 +466,13 @@ class TransferEngineTest {
             emit(DownloadEvent.Completed(file.absolutePath))
         }
 
-        override suspend fun refreshFileFromMessage(chatId: Long, messageId: Long): AppResult<RefreshedTelegramFile> {
-            val refreshed = refreshedByMessage[messageId]
+        override suspend fun refreshFileFromMessage(
+            chatId: Long,
+            messageId: Long?,
+            fallbackRemoteFileId: String?
+        ): AppResult<RefreshedTelegramFile> {
+            val refreshed = (messageId?.let { refreshedByMessage[it] })
+                ?: (fallbackRemoteFileId?.let { refreshedByFallbackRemote[it] })
             return if (refreshed != null) {
                 AppResult.Success(refreshed)
             } else {
@@ -591,6 +641,11 @@ class TransferEngineTest {
         override suspend fun updateFile(file: FileEntity) { files[file.id] = file }
         override suspend fun updateTelegramFileId(id: String, telegramFileId: String, updatedAt: Long) {
             files[id]?.let { files[id] = it.copy(telegramFileId = telegramFileId, updatedAt = updatedAt) }
+        }
+        override suspend fun updateTelegramFileReference(id: String, telegramMessageId: Long, telegramFileId: String, updatedAt: Long) {
+            files[id]?.let {
+                files[id] = it.copy(telegramMessageId = telegramMessageId, telegramFileId = telegramFileId, updatedAt = updatedAt)
+            }
         }
         override suspend fun deleteFile(id: String) { files.remove(id) }
         override suspend fun moveFiles(fileIds: List<String>, targetFolderId: String?) {}

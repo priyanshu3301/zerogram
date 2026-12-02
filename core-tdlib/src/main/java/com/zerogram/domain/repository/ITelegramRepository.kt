@@ -80,9 +80,14 @@ interface ITelegramRepository {
 
     /**
      * Refreshes a file descriptor directly from its Telegram message in [chatId].
-     * Used when a cached [remoteFileId] has an expired file_reference or isn't in TDLib's local DB.
+     * Used when a cached [remoteFileId] has an expired file_reference, isn't in TDLib's local DB,
+     * or when [messageId] is stale/missing and [fallbackRemoteFileId] can locate the message by unique ID.
      */
-    suspend fun refreshFileFromMessage(chatId: Long, messageId: Long): AppResult<RefreshedTelegramFile>
+    suspend fun refreshFileFromMessage(
+        chatId: Long,
+        messageId: Long?,
+        fallbackRemoteFileId: String? = null
+    ): AppResult<RefreshedTelegramFile>
 
     /**
      * Returns the contiguous downloaded prefix size starting from [offset].
@@ -180,15 +185,20 @@ sealed class UploadEvent {
 data class RefreshedTelegramFile(
     val localFileId: Int,
     val remoteFileId: String,
-    val sizeBytes: Long
+    val sizeBytes: Long,
+    val messageId: Long? = null
 )
 
 /**
  * Events emitted during a file download via [ITelegramRepository.downloadDocument].
  */
 sealed class DownloadEvent {
-    /** Emitted when a stale remote file ID was refreshed from its source message. */
-    data class RemoteFileRefreshed(val remoteFileId: String, val totalBytes: Long) : DownloadEvent()
+    /** Emitted when a stale remote file ID or message ID was refreshed from its source message. */
+    data class RemoteFileRefreshed(
+        val remoteFileId: String,
+        val totalBytes: Long,
+        val messageId: Long? = null
+    ) : DownloadEvent()
     /** Periodic progress update. */
     data class Progress(val downloadedBytes: Long, val totalBytes: Long) : DownloadEvent()
     /** Download completed successfully to TDLib cache. */
