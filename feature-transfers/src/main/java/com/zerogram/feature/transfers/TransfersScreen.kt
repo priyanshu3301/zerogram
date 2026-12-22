@@ -275,17 +275,12 @@ fun TransferListSection(
         val completedAndOthers = jobs.filter { it.job.status == "completed" || it.job.status == "failed" || it.job.status == "canceled" }
 
         val listState = androidx.compose.foundation.lazy.rememberLazyListState()
-        val flingBehavior = com.zerogram.core.ui.scroll.rememberZerogramFlingBehavior()
-        val overscrollEffect = com.zerogram.core.ui.scroll.rememberSpringOverscrollEffect()
 
         Box(modifier = Modifier.fillMaxSize()) {
             LazyColumn(
                 state = listState,
-                modifier = Modifier
-                    .fillMaxSize()
-                    .overscroll(overscrollEffect),
-                contentPadding = PaddingValues(vertical = 8.dp),
-                flingBehavior = flingBehavior
+                modifier = Modifier.fillMaxSize(),
+                contentPadding = PaddingValues(vertical = 8.dp)
             ) {
             if (inProgress.isNotEmpty()) {
                 item {

@@ -102,7 +102,20 @@ fun HomeScreen(
                             // This prevents Material 3 from rendering two texts and crossfading them (the "double shadow" issue).
                         },
                         actions = {
-                            IconButton(onClick = onSearchClick) {
+                            val sharedScope = LocalSharedTransitionScope.current
+                            val animScope = LocalAnimatedVisibilityScope.current
+                            val searchBtnModifier = if (sharedScope != null && animScope != null) {
+                                with(sharedScope) {
+                                    Modifier.sharedBounds(
+                                        sharedContentState = rememberSharedContentState(key = "search_bar_container"),
+                                        animatedVisibilityScope = animScope,
+                                        boundsTransform = { _, _ -> SharedBoundsAnimSpec },
+                                        resizeMode = SharedTransitionScope.ResizeMode.scaleToBounds()
+                                    )
+                                }
+                            } else Modifier
+
+                            IconButton(onClick = onSearchClick, modifier = searchBtnModifier) {
                                 Icon(painter = painterResource(id = R.drawable.ic_thin_search), contentDescription = "Search", tint = MaterialTheme.colorScheme.onBackground, modifier = Modifier.size(24.dp))
                             }
                             Box {
@@ -167,40 +180,36 @@ fun HomeScreen(
 
             @Composable
             override fun BottomBar() {
-                Column(modifier = Modifier.background(MaterialTheme.colorScheme.background).windowInsetsPadding(WindowInsets.navigationBars)) {
-                    // Custom Navigation Bar to replicate TabRow-style indicator
-                    TabRow(
-                        selectedTabIndex = pagerState.currentPage,
-                        modifier = Modifier.height(64.dp),
-                        containerColor = MaterialTheme.colorScheme.background,
-                        contentColor = MaterialTheme.colorScheme.onBackground,
-                        indicator = { tabPositions ->
-                            Box(
-                                modifier = Modifier
-                                    .tabIndicatorOffset(tabPositions[pagerState.currentPage])
-                                    .height(3.dp)
-                                    .background(MaterialTheme.colorScheme.primary, RoundedCornerShape(topStart = 3.dp, topEnd = 3.dp))
-                            )
-                        },
-                        divider = {}
-                    ) {
-                        Tab(
-                            selected = pagerState.currentPage == 0,
-                            onClick = { coroutineScope.launch { pagerState.scrollToPage(0) } },
-                            selectedContentColor = MaterialTheme.colorScheme.onBackground,
-                            unselectedContentColor = MaterialTheme.colorScheme.onSurfaceVariant,
-                            text = { Text("Files") },
-                            icon = { Icon(Icons.Default.Folder, contentDescription = "Files", modifier = Modifier.size(24.dp)) }
+                NavigationBar(
+                    containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
+                    contentColor = MaterialTheme.colorScheme.onSurface
+                ) {
+                    NavigationBarItem(
+                        selected = pagerState.currentPage == 0,
+                        onClick = { coroutineScope.launch { pagerState.animateScrollToPage(0) } },
+                        icon = { Icon(Icons.Default.Folder, contentDescription = "Files") },
+                        label = { Text("Files") },
+                        colors = NavigationBarItemDefaults.colors(
+                            selectedIconColor = MaterialTheme.colorScheme.onSecondaryContainer,
+                            selectedTextColor = MaterialTheme.colorScheme.onSurface,
+                            indicatorColor = MaterialTheme.colorScheme.secondaryContainer,
+                            unselectedIconColor = MaterialTheme.colorScheme.onSurfaceVariant,
+                            unselectedTextColor = MaterialTheme.colorScheme.onSurfaceVariant
                         )
-                        Tab(
-                            selected = pagerState.currentPage == 1,
-                            onClick = { coroutineScope.launch { pagerState.scrollToPage(1) } },
-                            selectedContentColor = MaterialTheme.colorScheme.onBackground,
-                            unselectedContentColor = MaterialTheme.colorScheme.onSurfaceVariant,
-                            text = { Text("Transfers") },
-                            icon = { Icon(Icons.Outlined.SwapVert, contentDescription = "Transfers", modifier = Modifier.size(24.dp)) }
+                    )
+                    NavigationBarItem(
+                        selected = pagerState.currentPage == 1,
+                        onClick = { coroutineScope.launch { pagerState.animateScrollToPage(1) } },
+                        icon = { Icon(Icons.Outlined.SwapVert, contentDescription = "Transfers") },
+                        label = { Text("Transfers") },
+                        colors = NavigationBarItemDefaults.colors(
+                            selectedIconColor = MaterialTheme.colorScheme.onSecondaryContainer,
+                            selectedTextColor = MaterialTheme.colorScheme.onSurface,
+                            indicatorColor = MaterialTheme.colorScheme.secondaryContainer,
+                            unselectedIconColor = MaterialTheme.colorScheme.onSurfaceVariant,
+                            unselectedTextColor = MaterialTheme.colorScheme.onSurfaceVariant
                         )
-                    }
+                    )
                 }
             }
         }
@@ -218,12 +227,9 @@ fun HomeScreen(
                 .padding(innerPadding)
                 .nestedScroll(scrollBehavior.nestedScrollConnection)
         ) {
-        val overscrollEffect = com.zerogram.core.ui.scroll.rememberSpringOverscrollEffect()
         HorizontalPager(
             state = pagerState,
-            modifier = Modifier
-                .fillMaxSize()
-                .overscroll(overscrollEffect)
+            modifier = Modifier.fillMaxSize()
         ) { page ->
             when (page) {
                 0 -> HomeFilesContent(
@@ -273,12 +279,26 @@ fun HomeFilesContent(
         item { Spacer(modifier = Modifier.height(24.dp)) }
 
         item {
+            val sharedScope = LocalSharedTransitionScope.current
+            val animScope = LocalAnimatedVisibilityScope.current
+            val deletedCardModifier = if (sharedScope != null && animScope != null) {
+                with(sharedScope) {
+                    Modifier.sharedBounds(
+                        sharedContentState = rememberSharedContentState(key = "recently_deleted_card"),
+                        animatedVisibilityScope = animScope,
+                        boundsTransform = { _, _ -> SharedBoundsAnimSpec },
+                        resizeMode = SharedTransitionScope.ResizeMode.scaleToBounds()
+                    )
+                }
+            } else Modifier
+
             Card(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 16.dp),
+                    .padding(horizontal = 16.dp)
+                    .then(deletedCardModifier),
                 shape = MaterialTheme.shapes.medium,
-                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainer)
             ) {
                 Row(
                     modifier = Modifier
@@ -351,19 +371,15 @@ fun StorageCard(
         }
         Spacer(modifier = Modifier.height(12.dp))
 
-        Box(
+        LinearProgressIndicator(
+            progress = { 0.6f },
             modifier = Modifier
                 .fillMaxWidth()
                 .height(8.dp)
-                .background(Color(0xFF333333), MaterialTheme.shapes.medium)
-        ) {
-            Box(
-                modifier = Modifier
-                    .fillMaxWidth(0.6f)
-                    .fillMaxHeight()
-                    .background(Color(0xFF64B5F6), MaterialTheme.shapes.medium)
-            )
-        }
+                .clip(MaterialTheme.shapes.medium),
+            color = MaterialTheme.colorScheme.secondary,
+            trackColor = MaterialTheme.colorScheme.surfaceContainerHighest
+        )
     }
 }
 

@@ -317,18 +317,10 @@ class MainActivity : ComponentActivity() {
                             composable(
                                 route = "${NavigationRoutes.CATEGORY_PREFIX}{categoryName}",
                                 arguments = listOf(navArgument("categoryName") { type = NavType.StringType }),
-                                enterTransition = { 
-                                    slideIntoContainer(AnimatedContentTransitionScope.SlideDirection.Left, animationSpec = tween(300, easing = FastOutSlowInEasing))
-                                },
-                                exitTransition = { 
-                                    slideOutOfContainer(AnimatedContentTransitionScope.SlideDirection.Left, animationSpec = tween(300, easing = FastOutSlowInEasing)) 
-                                },
-                                popEnterTransition = { 
-                                    slideIntoContainer(AnimatedContentTransitionScope.SlideDirection.Right, animationSpec = tween(300, easing = FastOutSlowInEasing)) 
-                                },
-                                popExitTransition = { 
-                                    slideOutOfContainer(AnimatedContentTransitionScope.SlideDirection.Right, animationSpec = tween(300, easing = FastOutSlowInEasing))
-                                }
+                                enterTransition = { fadeIn(animationSpec = tween(250, easing = LinearOutSlowInEasing)) },
+                                exitTransition = { fadeOut(animationSpec = tween(250, easing = FastOutLinearInEasing)) },
+                                popEnterTransition = { fadeIn(animationSpec = tween(250, easing = LinearOutSlowInEasing)) },
+                                popExitTransition = { fadeOut(animationSpec = tween(250, easing = FastOutLinearInEasing)) }
                             ) { backStackEntry ->
                                 CompositionLocalProvider(LocalAnimatedVisibilityScope provides this@composable) {
                                     val catName = backStackEntry.arguments?.getString("categoryName") ?: ""
@@ -339,16 +331,32 @@ class MainActivity : ComponentActivity() {
                                 }
                             }
                             
-                            composable(NavigationRoutes.RECENTLY_DELETED) {
-                                RecentlyDeletedScreen(
-                                    onNavigateBack = { navController.popBackStack() }
-                                )
+                            composable(
+                                NavigationRoutes.RECENTLY_DELETED,
+                                enterTransition = { fadeIn(animationSpec = tween(250, easing = LinearOutSlowInEasing)) },
+                                exitTransition = { fadeOut(animationSpec = tween(250, easing = FastOutLinearInEasing)) },
+                                popEnterTransition = { fadeIn(animationSpec = tween(250, easing = LinearOutSlowInEasing)) },
+                                popExitTransition = { fadeOut(animationSpec = tween(250, easing = FastOutLinearInEasing)) }
+                            ) {
+                                CompositionLocalProvider(LocalAnimatedVisibilityScope provides this@composable) {
+                                    RecentlyDeletedScreen(
+                                        onNavigateBack = { navController.popBackStack() }
+                                    )
+                                }
                             }
                             
-                            composable(NavigationRoutes.SEARCH) {
-                                SearchScreen(
-                                    onNavigateBack = { navController.popBackStack() }
-                                )
+                            composable(
+                                NavigationRoutes.SEARCH,
+                                enterTransition = { fadeIn(animationSpec = tween(250, easing = LinearOutSlowInEasing)) },
+                                exitTransition = { fadeOut(animationSpec = tween(250, easing = FastOutLinearInEasing)) },
+                                popEnterTransition = { fadeIn(animationSpec = tween(250, easing = LinearOutSlowInEasing)) },
+                                popExitTransition = { fadeOut(animationSpec = tween(250, easing = FastOutLinearInEasing)) }
+                            ) {
+                                CompositionLocalProvider(LocalAnimatedVisibilityScope provides this@composable) {
+                                    SearchScreen(
+                                        onNavigateBack = { navController.popBackStack() }
+                                    )
+                                }
                             }
                                 } // end NavHost
                                 } // end AppScaffold

@@ -113,8 +113,22 @@ fun CategoryScreen(
     val sharedTransitionScope = LocalSharedTransitionScope.current
     val animatedVisibilityScope = LocalAnimatedVisibilityScope.current
 
-    val modifier = Modifier
-    val listModifier = Modifier
+    val modifier = if (sharedTransitionScope != null && animatedVisibilityScope != null) {
+        with(sharedTransitionScope) {
+            Modifier.sharedBounds(
+                sharedContentState = rememberSharedContentState(key = "category_card_to_screen_$categoryName"),
+                animatedVisibilityScope = animatedVisibilityScope,
+                boundsTransform = { _, _ -> com.zerogram.core.ui.navigation.SharedBoundsAnimSpec },
+                resizeMode = androidx.compose.animation.SharedTransitionScope.ResizeMode.scaleToBounds()
+            )
+        }
+    } else Modifier
+
+    val listModifier = if (sharedTransitionScope != null) {
+        with(sharedTransitionScope) {
+            Modifier.skipToLookaheadSize()
+        }
+    } else Modifier
 
     val transition = animatedVisibilityScope?.transition
     val isTransitionFinished by remember(transition) {

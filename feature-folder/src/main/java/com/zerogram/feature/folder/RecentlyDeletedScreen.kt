@@ -35,9 +35,14 @@ import com.zerogram.core.ui.animation.ZerogramTransitionPhysics.bottomBarEnter
 import com.zerogram.core.ui.animation.ZerogramTransitionPhysics.bottomBarExit
 import com.zerogram.core.ui.animation.ZerogramTransitionPhysics.topBarEnter
 import com.zerogram.core.ui.animation.ZerogramTransitionPhysics.topBarExit
+import com.zerogram.core.ui.navigation.LocalAnimatedVisibilityScope
+import com.zerogram.core.ui.navigation.LocalSharedTransitionScope
+import com.zerogram.core.ui.navigation.SharedBoundsAnimSpec
+import androidx.compose.animation.ExperimentalSharedTransitionApi
+import androidx.compose.animation.SharedTransitionScope
 import androidx.activity.compose.BackHandler
 
-@OptIn(ExperimentalMaterial3Api::class)
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalSharedTransitionApi::class)
 @Composable
 fun RecentlyDeletedScreen(
     onNavigateBack: () -> Unit,
@@ -327,11 +332,24 @@ fun RecentlyDeletedScreen(
         }
     }
 
+    val sharedTransitionScope = LocalSharedTransitionScope.current
+    val animatedVisibilityScope = LocalAnimatedVisibilityScope.current
+    val containerModifier = if (sharedTransitionScope != null && animatedVisibilityScope != null) {
+        with(sharedTransitionScope) {
+            Modifier.sharedBounds(
+                sharedContentState = rememberSharedContentState(key = "recently_deleted_card"),
+                animatedVisibilityScope = animatedVisibilityScope,
+                boundsTransform = { _, _ -> SharedBoundsAnimSpec },
+                resizeMode = SharedTransitionScope.ResizeMode.scaleToBounds()
+            )
+        }
+    } else Modifier
+
     Scaffold(
         topBar = { renderer.TopBar() },
         bottomBar = { renderer.BottomBar() },
         containerColor = BackgroundColor,
-        modifier = Modifier.fillMaxSize()
+        modifier = containerModifier.fillMaxSize()
     ) { innerPadding ->
         Box(
             modifier = Modifier

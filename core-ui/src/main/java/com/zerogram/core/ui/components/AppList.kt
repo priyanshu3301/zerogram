@@ -7,10 +7,6 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
-import androidx.compose.foundation.OverscrollEffect
-import androidx.compose.foundation.overscroll
-import com.zerogram.core.ui.scroll.rememberSpringOverscrollEffect
-import com.zerogram.core.ui.scroll.rememberZerogramFlingBehavior
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.ChevronRight
 import androidx.compose.material3.*
@@ -87,15 +83,12 @@ fun AppList(
     labelProvider: ((Int) -> String)? = null
 ) {
     val listState = rememberLazyListState()
-    val flingBehavior = rememberZerogramFlingBehavior()
-    val overscrollEffect = rememberSpringOverscrollEffect()
 
     Box(modifier = modifier.fillMaxSize()) {
         LazyColumn(
             state = listState,
-            modifier = Modifier.fillMaxSize().overscroll(overscrollEffect),
-            contentPadding = contentPadding,
-            flingBehavior = flingBehavior
+            modifier = Modifier.fillMaxSize(),
+            contentPadding = contentPadding
         ) {
         items(
             items = items.items,
@@ -137,7 +130,7 @@ fun AppListItemRow(
     onClick: () -> Unit,
     onLongClick: () -> Unit = {}
 ) {
-    val backgroundColor = if (isSelected) Color(0xFF1A1A1A) else Color.Transparent
+    val backgroundColor = if (isSelected) MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.45f) else Color.Transparent
     
     Column(
         modifier = modifier
@@ -145,7 +138,7 @@ fun AppListItemRow(
             .heightIn(min = 60.dp)
             .background(backgroundColor)
             .combinedClickable(
-                indication = ripple(color = Color(0xFFA0A0A0)),
+                indication = ripple(color = MaterialTheme.colorScheme.onSurfaceVariant),
                 interactionSource = null,
                 onClick = onClick,
                 onLongClick = onLongClick

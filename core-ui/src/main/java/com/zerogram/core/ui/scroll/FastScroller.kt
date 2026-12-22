@@ -11,6 +11,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.KeyboardArrowUp
 import androidx.compose.material3.Icon
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -47,9 +48,9 @@ fun FastScroller(
     listState: LazyListState,
     modifier: Modifier = Modifier,
     thumbWidth: Dp = 4.dp,
-    thumbColor: Color = Color(0xFF64B5F6),
-    thumbActiveColor: Color = Color(0xFF1E88E5),
-    trackColor: Color = Color(0x33FFFFFF),
+    thumbColor: Color = MaterialTheme.colorScheme.secondary,
+    thumbActiveColor: Color = MaterialTheme.colorScheme.primary,
+    trackColor: Color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f),
     autoHideDelayMs: Long = 1500L,
     labelProvider: ((Int) -> String)? = null
 ) {
